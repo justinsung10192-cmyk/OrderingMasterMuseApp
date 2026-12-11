@@ -47,7 +47,8 @@ for (let n = 1; n <= 37; n++) {
   const isAdmin = seat === ADMIN_SEAT;
   const role = isAdmin ? 'Admin' : 'Student';
   const name = `同學${seat}`;
-  lines.push(`INSERT INTO users (id, class_id, student_no, seat_no, student_name, role, password_hash, salt, wallet_balance_cents, must_change_password, is_disabled, auth_version, created_at, updated_at) VALUES (${sqlStr(id)}, ${sqlStr(CLASS_ID)}, ${sqlStr(seat)}, ${sqlStr(seat)}, ${sqlStr(name)}, ${sqlStr(role)}, ${sqlStr(DEFAULT_HASH)}, ${sqlStr(DEFAULT_SALT)}, 0, 1, 1, 0, 0, 0) ON CONFLICT(class_id, student_no) DO NOTHING;`);
+  // 欄位順序：wallet_balance_cents=0, must_change_password=<redacted>, is_disabled=0（舊種子皆為 false；勿寫 1，否則全部帳號無法登入）, auth_version=0, created_at=0, updated_at=0
+  lines.push(`INSERT INTO users (id, class_id, student_no, seat_no, student_name, role, password_hash, salt, wallet_balance_cents, must_change_password, is_disabled, auth_version, created_at, updated_at) VALUES (${sqlStr(id)}, ${sqlStr(CLASS_ID)}, ${sqlStr(seat)}, ${sqlStr(seat)}, ${sqlStr(name)}, ${sqlStr(role)}, ${sqlStr(DEFAULT_HASH)}, ${sqlStr(DEFAULT_SALT)}, 0, 1, 0, 0, 0, 0) ON CONFLICT(class_id, student_no) DO NOTHING;`);
 }
 
 const stores = [
