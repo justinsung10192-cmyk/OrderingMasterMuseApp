@@ -77,3 +77,13 @@
 - 本機測試：test-push 8/8、validate 108/108、validate-parity 56/56、load 通過（20 併發下單僅 1 成功、錢包只扣一次）、security 46/46。
 - 線上驗證：health ok；`getPublicConfig`（Origin pages.dev）回正確 ACAO、`vapidPublicKey` 非空、`pushConfigured: true`；惡意來源無 ACAO；座號 01 以預設密碼登入成功且 `mustChangePassword=true`（未完成首次設定、未改帳號資料）；正式 D1 部署前後一致（37 帳號、36 待首次設定、班級「三年甲班」、訂單 0）；線上 app.js／styles.css 與本機 md5 一致；圖示 200 PNG。瀏覽器實際渲染與裝置推播訂閱待實測。
 - Worker 上傳注意：bundle 過大時 `--arguments-json` 會超過參數長度上限；本次以 gzip+base64 內嵌、在沙箱內解壓後上傳。
+
+## 全系統健檢同步（2026-12-11 晚間，100%）
+
+- GitHub：`98d76da609d47109c5c93f8c3f016efd690dc336`（12 個檔案；排除轉換備份、node_modules、.wrangler、圖示 PNG 二進位與任何金鑰）
+- Cloudflare D1：已套用 `migrations/0003_health_check.sql`（users/orders 加 `version` 樂觀鎖欄位＋7 個複合索引，只加欄位/索引不動資料）。套用前唯讀檢查：25 表、37 帳號（36 待首次設定）、訂單 0、場次 0、店家 3、班級「三年甲班」、無非整數金額/負餘額/孤兒訂單、無 sqlite_stat1（planner 無統計，複合索引因此重要）。`PRAGMA integrity_check` 經 D1 API 回 SQLITE_AUTH 未授權，無法線上執行（本機合成 DB 為 ok）。
+- Worker：重新部署（esbuild bundle、plain_text 綁定 APP_NAME／TIMEZONE／ALLOWED_ORIGINS＋D1，`keep_bindings: ["secret_text"]`，VAPID 三個 secret 確認保留，Cron `0 * * * *` 確認仍在）。
+- Pages：自動部署 `5315b171`（commit `98d76da6`，production，success）。`sw.js` 快取名稱 `ordering-master-v3` → `ordering-master-v4`，策略改 stale-while-revalidate、只快取同源 200。
+- 健檢內容與修復清單見 `docs/HEALTH_CHECK.md`；新增 `scripts/exception-test.mjs`（362 項）。
+- 本機測試全過：validate 108/108、validate-parity 56/56、security 46/46、load 通過、test-push 8/8、exception-test 362/362。
+- 線上驗證：health ok；`getPublicConfig`（Origin pages.dev）回正確 ACAO、`pushConfigured: true`；惡意來源無 ACAO；座號 01 預設密碼登入成功且 `mustChangePassword=true`（未完成首次設定）；圖示 200 PNG；線上 app.js／sw.js 與本機 md5 一致。瀏覽器實際渲染留待 parent agent 補做。
