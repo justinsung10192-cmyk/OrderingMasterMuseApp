@@ -1,0 +1,52 @@
+:root { --ledger: #1e3a2f; --paper: #f7f4ec; --apricot: #e8a34c; --stamp: #c96f4a; --ink: #222; --muted: #6b7280; --line: #e5e0d3; --card: #fff; --danger: #b91c1c; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, "PingFang TC", "Noto Sans TC", sans-serif; background: var(--paper); color: var(--ink); }
+.boot { padding: 40px; text-align: center; color: var(--muted); }
+button { font-family: inherit; cursor: pointer; }
+input, select, textarea { font-family: inherit; font-size: 16px; }
+a { color: var(--ledger); }
+.header { position: sticky; top: 0; z-index: 20; background: var(--ledger); color: #fff; padding: 12px 16px calc(10px + env(safe-area-inset-top, 0px)); }
+.header h1 { font-size: 18px; margin: 0; }
+.header .sub { font-size: 12px; opacity: .85; margin-top: 2px; }
+.header .wallet { font-size: 13px; margin-top: 4px; }
+.header .wallet b { font-size: 18px; }
+.nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: flex; background: #fff; border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom, 0px); }
+.nav button { flex: 1; border: 0; background: none; padding: 10px 0 8px; font-size: 12px; color: var(--muted); }
+.nav button.on { color: var(--ledger); font-weight: 700; }
+.main { padding: 12px 12px 84px; max-width: 720px; margin: 0 auto; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+.card h2 { font-size: 16px; margin: 0 0 8px; }
+.card h3 { font-size: 14px; margin: 12px 0 6px; }
+.muted { color: var(--muted); font-size: 13px; }
+.small { font-size: 12px; color: var(--muted); }
+.row { display: flex; gap: 8px; align-items: center; }
+.row.space { justify-content: space-between; }
+.btn { display: inline-block; border: 0; border-radius: 10px; background: var(--ledger); color: #fff; padding: 10px 16px; font-size: 14px; font-weight: 700; }
+.btn.secondary { background: #fff; color: var(--ledger); border: 1px solid var(--ledger); }
+.btn.danger { background: var(--danger); }
+.btn:disabled { opacity: .5; }
+.btn.block { width: 100%; }
+.field { display: block; width: 100%; border: 1px solid #d1d5db; border-radius: 10px; padding: 10px 12px; margin: 6px 0; background: #fff; }
+label.lbl { font-size: 13px; font-weight: 700; display: block; margin-top: 8px; }
+.session { display: block; width: 100%; text-align: left; border: 1px solid var(--line); background: #fff; border-radius: 12px; padding: 12px; margin-bottom: 8px; }
+.session .store { font-weight: 800; font-size: 15px; }
+.session .meta { font-size: 13px; color: var(--muted); margin-top: 2px; }
+.badge { display: inline-block; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 2px 8px; background: #eef2ef; color: var(--ledger); }
+.badge.warn { background: #fef3c7; color: #92400e; }
+.badge.bad { background: #fee2e2; color: #991b1b; }
+.qty { display: inline-flex; align-items: center; gap: 8px; }
+.qty button { width: 30px; height: 30px; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; font-size: 16px; }
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 50; display: flex; align-items: flex-end; justify-content: center; }
+.modal { background: #fff; width: 100%; max-width: 720px; max-height: 88vh; overflow: auto; border-radius: 16px 16px 0 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px)); }
+.modal h2 { margin-top: 0; }
+.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 76px; background: #111; color: #fff; padding: 10px 16px; border-radius: 999px; font-size: 14px; z-index: 99; max-width: 92vw; text-align: center; }
+table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.tbl th, table.tbl td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.tabs { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 10px; }
+.tabs button { border: 1px solid var(--line); background: #fff; border-radius: 999px; padding: 6px 12px; font-size: 13px; white-space: nowrap; }
+.tabs button.on { background: var(--ledger); color: #fff; border-color: var(--ledger); }
+.pin { font-size: 40px; letter-spacing: 12px; font-weight: 900; text-align: center; }
+.qrbox { display: flex; justify-content: center; padding: 12px; }
+.login-hero { background: var(--ledger); color: #fff; border-radius: 16px; padding: 24px 18px; margin-bottom: 12px; }
+.login-hero h1 { margin: 0 0 6px; font-size: 24px; }
+.login-hero p { margin: 0; opacity: .9; font-size: 14px; }

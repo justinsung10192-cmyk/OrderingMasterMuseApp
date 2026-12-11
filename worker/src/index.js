@@ -1,0 +1,138 @@
+// OrderingMasterMuseApp Worker：POST /api/gas（與舊系統相同合約 {action, data, token}，
+// 前端與舊流程不需改呼叫方式）+ GET /api/health + Workers Cron Triggers 提醒。
+// 權限模型：PUBLIC 動作不需登入；ADMIN 動作需 Admin；Teacher 僅能用行事曆與個人設定。
+// CORS：只允許 ALLOWED_ORIGINS（環境變數，以逗號分隔）；未設定時不回 Access-Control-Allow-Origin。
+import { AppError, appError, jsonResponse, corsHeaders, taipeiDateString } from './lib.js';
+import { qOne, qAll, qRun } from './db.js';
+import { validateSession } from './auth.js';
+import { coreActions } from './handlers-core.js';
+import { adminActions } from './handlers-admin.js';
+import { extraActions } from './handlers-extra.js';
+import { sendPushToClass, sendPushToUser, pushConfigured } from './push.js';
+
+const HANDLERS = { ...coreActions, ...adminActions, ...extraActions };
+const PUBLIC = new Set(['getPublicConfig', 'login']); // completeSetup 需登入（以預設密碼登入後、must_change_password 狀態下呼叫），照舊系統
+const TEACHER_ALLOWED = new Set([
+  'getBootstrap', 'getMe', 'getSession', 'getChangelog',
+  'calendarList', 'calendarCreate', 'calendarUpdate', 'calendarDelete',
+  'completeSetup', 'updateProfile', 'changePassword', 'logout',
+  'pushSubscribe', 'pushUnsubscribe',
+]);
+const ADMIN = new Set([
+  'adminSaveSession', 'adminUpdateSessionCutoff', 'adminUpdateSessionDate', 'adminSetWeekCutoff',
+  'adminCloseSession', 'adminDeleteSession', 'adminPublishWeek', 'adminSetHoliday', 'adminRemoveHoliday',
+  'adminGetWeekSchedule', 'adminCatalog', 'adminSaveStore', 'adminDeleteStore', 'adminSaveMenuItem',
+  'adminDeleteMenuItem', 'adminSetItemActive', 'adminBatchSaveMenuItems', 'adminBatchAdjustPrice',
+  'adminTopUp', 'adminSettleCash', 'adminPartialPay', 'adminSettleWeek', 'adminManualBalance',
+  'adminResolveVerification', 'adminResolvePin', 'adminResolveSeat', 'adminConfirmPickup',
+  'adminGetDashboard', 'adminGetDaySummary', 'adminGetActivityLog', 'adminListUsers', 'adminCreateUser',
+  'adminSetUserDisabled', 'adminDeleteUser', 'adminResetPassword', 'adminSetRole', 'adminGetSettings',
+  'adminSaveSettings', 'adminGetOverdueList', 'adminResetAllData', 'adminResolveSeat',
+  'adminSaveRecurring', 'adminClearRecurring', 'aiRecognizeMenu', 'aiRecognizeMonthlyMenu',
+  'adminImportMonthlyMenu', 'adminImportVendorMenu', 'calendarAiRecognize', 'adminGetDailyMenus', 'adminDeleteDailyMenu',
+  'adminDeleteDailyMenuItem', 'adminClearDailyMenus', 'adminCancelOrder', 'adminGetOrderContext',
+  'adminEditOrder', 'adminExportBackup', 'adminSetDutyExempt', 'adminSetDuty', 'adminClearDuty',
+  'adminRestoreBackup', 'adminBroadcast', 'adminGetPushStatus', 'calendarLogs', 'aiGetSettings',
+  'aiSaveSettings', 'adminGetTreatSessions', 'adminListLeave', 'adminResolveLeave',
+  'adminDeleteRecommendation', 'adminAddChangelog', 'adminDeleteChangelog',
+]);
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    const cors = corsHeaders(env, req);
+    if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+    try {
+      if (req.method === 'GET' && url.pathname === '/api/health') {
+        return jsonResponse({ ok: true, service: 'ordering-master-api', version: '1.0.0', time: new Date().toISOString() }, 200, cors);
+      }
+      if (req.method !== 'POST' || url.pathname !== '/api/gas') {
+        return jsonResponse({ ok: false, error: '找不到此 API。' }, 404, cors);
+      }
+      let body;
+      try { body = await req.json(); } catch { throw appError('INVALID_INPUT', '請求格式不正確。'); }
+      const action = body?.action;
+      const data = body?.data || {};
+      const token = body?.token || '';
+      if (!action || typeof action !== 'string' || !HANDLERS[action]) throw appError('NOT_FOUND', '未知的動作。', 404);
+      const ip = req.headers.get('CF-Connecting-IP') || req.headers.get('X-Forwarded-For') || 'unknown';
+      const context = { db: env.DB, env, token, ip, classId: 'demo' };
+      if (!PUBLIC.has(action)) {
+        context.user = await validateSession(env.DB, token);
+        context.classId = context.user.class_id || 'demo';
+        if (ADMIN.has(action) && context.user.role !== 'Admin') throw appError('FORBIDDEN', '需要管理員權限。', 403);
+        if (context.user.role === 'Teacher' && !TEACHER_ALLOWED.has(action)) throw appError('FORBIDDEN', '師長帳號僅能使用行事曆與個人設定。', 403);
+        // 首次設定未完成者：除完成設定相關動作外，一律擋下（舊系統只在 completeSetup 檢查，
+        // 但 getBootstrap 等動作會讓未改密碼者繼續使用；新版在路由層統一擋）
+        if (context.user.must_change_password && !['completeSetup', 'logout', 'getPublicConfig'].includes(action)) {
+          throw appError('MUST_CHANGE_PASSWORD', '請先完成首次設定（設定姓名與新密碼）。', 403);
+        }
+      }
+      const result = await HANDLERS[action](data, context);
+      return jsonResponse({ ok: true, data: result }, 200, cors);
+    } catch (e) {
+      if (e instanceof AppError) return jsonResponse({ ok: false, error: e.message, code: e.code }, e.status || 400, cors);
+      console.error('worker error', e);
+      return jsonResponse({ ok: false, error: '系統暫時無法完成此操作。' }, 500, cors);
+    }
+  },
+
+  // Workers Cron Triggers（每小時）：訂餐開始補發、即將截止提醒、欠繳催繳。
+  // 舊系統用 Supabase pg_cron + pg_net 呼叫 /api/cron?secret=…；新版改 Cron Triggers，
+  // 不再把 secret 放 URL。
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runCron(env));
+  },
+};
+
+async function runCron(env) {
+  const db = env.DB;
+  const now = Date.now();
+  const result = { startNotices: 0, cutoffReminders: 0, overdueReminders: 0 };
+  if (!pushConfigured(env)) return { ...result, pushConfigured: false };
+  try {
+    // 1) 訂餐開始（已開放但未通知）
+    const startSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND start_notice_sent = 0');
+    for (const s of startSessions) {
+      const store = await qOne(db, 'SELECT name FROM stores WHERE id = ?', [s.store_id]);
+      await sendPushToClass(db, env, s.class_id, { title: '訂餐開始囉！', body: `「${store?.name || '訂餐'}」${s.order_date} 已開放訂餐。`, url: '/' });
+      await qRun(db, 'UPDATE sessions SET start_notice_sent = 1 WHERE id = ?', [s.id]);
+      result.startNotices++;
+    }
+    // 2) 即將截止（1 小時內）
+    const horizon = now + 60 * 60 * 1000;
+    const cutoffSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND cutoff_reminder_sent = 0 AND cutoff_at <= ? AND cutoff_at >= ?', [horizon, now]);
+    const userIds = new Set();
+    for (const s of cutoffSessions) {
+      const orders = await qAll(db, 'SELECT user_id FROM orders WHERE session_id = ? AND is_deleted = 0', [s.id]);
+      for (const o of orders) userIds.add(o.user_id);
+    }
+    for (const uid of userIds) {
+      await sendPushToUser(db, env, uid, { title: '訂餐即將截止', body: '你的訂餐將於 1 小時內截止，記得確認訂單。', url: '/' });
+      result.cutoffReminders++;
+    }
+    for (const s of cutoffSessions) await qRun(db, 'UPDATE sessions SET cutoff_reminder_sent = 1 WHERE id = ?', [s.id]);
+    // 3) 欠繳催繳（截止超過 24 小時仍未結清；依班級設定的間隔節流）
+    const classes = await qAll(db, 'SELECT * FROM classes');
+    for (const cls of classes) {
+      const remindHours = Number(cls.overdue_remind_hours || 24);
+      const lastRow = await qOne(db, "SELECT value FROM app_settings WHERE class_id = ? AND key = 'last_overdue_reminder'", [cls.class_id]);
+      const lastTs = lastRow ? Date.parse(lastRow.value) : 0;
+      if (lastTs && now - lastTs < remindHours * 3600 * 1000) continue;
+      const threshold = now - 24 * 3600 * 1000;
+      const expired = await qAll(db, 'SELECT id FROM sessions WHERE class_id = ? AND is_deleted = 0 AND cutoff_at < ?', [cls.class_id, threshold]);
+      if (!expired.length) continue;
+      const sids = expired.map((s) => s.id);
+      const unpaid = await qAll(db, `SELECT DISTINCT user_id FROM orders WHERE session_id IN (${sids.map(() => '?').join(',')}) AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, sids);
+      for (const u of unpaid) {
+        await sendPushToUser(db, env, u.user_id, { title: '午餐費用提醒', body: '你還有超過 24 小時未結清的午餐費用，請記得繳交。', url: '/' });
+        result.overdueReminders++;
+      }
+      await qRun(db, `INSERT INTO app_settings (id, class_id, key, value, updated_at) VALUES (?, ?, 'last_overdue_reminder', ?, ?) ON CONFLICT(class_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        [crypto.randomUUID(), cls.class_id, new Date(now).toISOString(), now]);
+    }
+  } catch (e) {
+    console.error('cron error', e);
+  }
+  return result;
+}

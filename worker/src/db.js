@@ -1,0 +1,69 @@
+// D1 資料存取層：全部參數化查詢（? 佔位符），不拼接 SQL。
+// 金流寫入一律走 db.batch()（D1 以單一交易執行，失敗整批 rollback），
+// 並以「條件式 UPDATE + 檢查 changes」做樂觀鎖，取代舊系統 Postgres 的 FOR UPDATE。
+
+export function row(r) { return r || null; }
+export async function qOne(db, sql, params = []) {
+  const r = await db.prepare(sql).bind(...params).first();
+  return r || null;
+}
+export async function qAll(db, sql, params = []) {
+  const r = await db.prepare(sql).bind(...params).all();
+  return r.results || [];
+}
+export async function qRun(db, sql, params = []) {
+  return db.prepare(sql).bind(...params).run();
+}
+// 批次交易：stmts 為已 bind 的 statement 陣列；回傳各結果（含 meta.changes）
+export async function tx(db, stmts) {
+  const res = await db.batch(stmts);
+  return res;
+}
+export function stmt(db, sql, params = []) { return db.prepare(sql).bind(...params); }
+
+export async function getClass(db, classId) {
+  const r = await qOne(db, 'SELECT * FROM classes WHERE class_id = ?', [classId]);
+  if (!r) throw new Error('NOT_FOUND_CLASS');
+  return r;
+}
+export async function getSetting(db, classId, key, def = '') {
+  const r = await qOne(db, 'SELECT value FROM app_settings WHERE class_id = ? AND key = ?', [classId, key]);
+  return r ? r.value : def;
+}
+export async function setSetting(db, classId, key, value) {
+  const now = Date.now();
+  await qRun(db, `INSERT INTO app_settings (id, class_id, key, value, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(class_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [crypto.randomUUID(), classId, key, String(value ?? ''), now]);
+}
+export async function audit(db, classId, actorId, action, targetType = '', targetId = '', detail = {}) {
+  await qRun(db, 'INSERT INTO audit_log (id, class_id, actor_id, action, target_type, target_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [crypto.randomUUID(), classId, actorId, action, targetType, targetId, JSON.stringify(detail), Date.now()]);
+}
+export function publicUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id, name: u.student_name, studentName: u.student_name, studentNo: u.student_no,
+    seatNo: u.seat_no, email: u.email || '', role: u.role,
+    walletBalance: Math.round(Number(u.wallet_balance_cents || 0)) / 100,
+    walletBalanceCents: Number(u.wallet_balance_cents || 0),
+    mustChangePassword: Boolean(u.must_change_password), isDisabled: Boolean(u.is_disabled),
+    dutyExempt: Boolean(u.duty_exempt),
+  };
+}
+export function orderItems(order) {
+  try { const v = JSON.parse(order?.items_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+}
+export function publicOrder(o) {
+  return {
+    orderId: o.id, sessionId: o.session_id, items: orderItems(o),
+    totalPrice: Math.round(Number(o.total_cents || 0)) / 100, totalCents: Number(o.total_cents || 0),
+    priorPaid: Math.round(Number(o.prior_paid_cents || 0)) / 100, priorPaidCents: Number(o.prior_paid_cents || 0),
+    treatCovered: Math.round(Number(o.treat_covered_cents || 0)) / 100,
+    paymentStatus: o.payment_status, pickupStatus: o.pickup_status, note: o.note || '', createdAt: o.created_at,
+  };
+}
+export function outstandingCents(order) {
+  if (order.payment_status === 'PaidWallet' || order.payment_status === 'PaidCash') return 0;
+  return Math.max(0, Number(order.total_cents || 0) - Number(order.prior_paid_cents || 0));
+}

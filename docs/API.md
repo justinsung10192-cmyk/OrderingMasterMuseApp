@@ -1,0 +1,95 @@
+# API 清單（v1）
+
+合約：`POST /api/gas`，body `{action, data, token}`，回應 `{ok, data}` 或 `{ok:false, error, code}`。
+動作名稱與舊系統 `api/gas.js` 相同；另加 `GET /api/health`。
+權限：P=公開（不需登入）、A=管理員、T=師長可用、S=學生可用（登入即可）。
+
+## 認證（`worker/src/handlers-core.js`）
+
+| 動作 | 權限 | 說明 |
+|---|---|---|
+| `getPublicConfig` | P | 班級名稱、純儲值模式、VAPID 公鑰、`defaultPasswordHint: true` |
+| `login` | P | `{studentNo, password}` → `{token, user}`；5 次失敗鎖 15 分鐘 |
+| `completeSetup` | S（需 `must_change_password`） | `{studentName, password}`；新密碼 ≥8 字元且不可等於預設密碼；回傳新 token |
+| `updateProfile` | S | 改姓名 |
+| `changePassword` | S | 舊密碼驗證；新密碼 ≥8 且不可等於預設密碼；回傳新 token |
+| `logout` | S | 銷毀目前 token |
+| `getMe` | S | 目前登入者＋班級設定 |
+| `getBootstrap` | S | 場次（前後 7/21 天，上限 200 筆）、我的訂單（上限 100 筆）、店家、投票、放假、公告 |
+| `getSession` | S | 單一場次＋菜單＋我的訂單 |
+
+## 訂單／錢包／核銷／投票／菜單
+
+| 動作 | 權限 | 說明 |
+|---|---|---|
+| `placeOrder` | S | 下單；支援 `idempotencyKey`；純儲值模式餘額不足拒單 |
+| `updateOrder` | S | 截止前改單（先退舊單錢包已付再重扣，保留已繳現金） |
+| `deleteOrder` | S | 取消訂單並退款（軟刪除） |
+| `adminCancelOrder` | A | 管理員取消指定訂單並退款 |
+| `adminGetOrderContext` | A | 管理員補單上下文 |
+| `adminEditOrder` | A | 管理員補單／改單（不受截止限制） |
+| `getWalletHistory` | S | 交易紀錄分頁（`offset`，每頁 50 筆）＋我的訂單 |
+| `adminTopUp` | A | 儲值（只抵已截止場次欠單，剩餘入錢包） |
+| `adminSettleCash` | A | 現金結清（優先以錢包餘額抵欠費） |
+| `adminSettleWeek` | A | 週結算 |
+| `adminManualBalance` | A | 手動調帳（調後餘額不可 < 0） |
+| `adminPartialPay` | A | 部分繳費（驗訂單歸屬與金額上限） |
+| `createVerification` | S | 產生 QR + 4 位 PIN（`{type: 'pay' \| 'pickup', sessionId?}`，5 分鐘效期） |
+| `adminResolveVerification` | A | 以 QR code 解析（一次有效） |
+| `adminResolvePin` | A | 以 4 位 PIN 解析（多筆 Pending 時拒絕） |
+| `adminResolveSeat` | A | 以座號查詢（取餐／結帳上下文） |
+| `adminConfirmPickup` | A | 取餐標記 |
+| `getVotes` | S | 本週投票狀況 |
+| `castVote` / `removeVote` | S | 投票／撤票（每週 3 票） |
+| `adminCatalog` | A | 店家＋品項目錄 |
+| `adminSaveStore` / `adminDeleteStore` | A | 店家新增／刪除（軟刪除） |
+| `adminSaveMenuItem` / `adminDeleteMenuItem` / `adminSetItemActive` | A | 品項新增／刪除／啟停 |
+| `adminBatchSaveMenuItems` / `adminBatchAdjustPrice` | A | 批次新增／批次調價 |
+| `adminGetDailyMenus` / `adminDeleteDailyMenu` / `adminDeleteDailyMenuItem` / `adminClearDailyMenus` | A | 每日菜單查詢／刪除／清除 |
+| `adminImportMonthlyMenu` / `adminImportVendorMenu` | A | 匯入月菜單／廠商菜單（AI 辨識結果） |
+
+## 場次排程（`worker/src/handlers-admin.js`）
+
+`adminSaveSession`（新增／修改；`cutoffTime` 為 `HH:mm`，以場次日期當日台灣時間計算；
+`isTreat`＋`treatCap` 為請客場次）、`adminUpdateSessionCutoff`（`HH:mm`，不可設為過去）、
+`adminUpdateSessionDate`（搬移日期，保留時分，新截止不可為過去）、
+`adminSetWeekCutoff`（整週改截止：**每天同一時分**分別計算）、
+`adminCloseSession`、`adminDeleteSession`（含退款）、`adminPublishWeek`、
+`adminSetHoliday` / `adminRemoveHoliday`、`adminGetWeekSchedule`、
+`adminSaveRecurring` / `adminClearRecurring`（每日固定店家）。
+
+## 管理後台
+
+`adminGetDashboard`、`adminGetDaySummary`、`adminGetActivityLog`（統一 `audit_log`，分頁）、
+`adminListUsers`、`adminCreateUser`（管理員輸入初始密碼 ≥8 字元）、
+`adminSetUserDisabled`、`adminDeleteUser`（軟刪除：停用，歷史保留）、
+`adminResetPassword`（重設為預設密碼 `lunch1234`，下次登入須重新設定）、
+`adminSetRole`（至少留 1 位啟用管理員）、`adminGetSettings` / `adminSaveSettings`（只更新有傳的欄位）、
+`adminGetOverdueList`、`adminResetAllData`（需 `confirm='RESET-ALL'`）、
+`adminSetDutyExempt` / `adminSetDuty` / `adminClearDuty`、
+`adminExportBackup`（分頁匯出，每頁 500 筆；密碼雜湊／PIN／QR 雜湊／AI 金鑰已剔除）、
+`adminRestoreBackup`（501：拒絕線上直接覆寫，改走離線遷移工具）、
+`adminAddChangelog` / `adminDeleteChangelog`、`adminGetTreatSessions`。
+
+## 行事曆／請假／推薦／欠費／更新日誌（`worker/src/handlers-extra.js`）
+
+`calendarList` / `calendarCreate` / `calendarUpdate` / `calendarDelete` / `calendarLogs` /
+`calendarAiRecognize`（**A**；舊系統 gas.js 漏列，學生可呼叫，新版已補入 ADMIN）、
+`createLeave` / `listLeave` / `adminListLeave` / `adminResolveLeave`（批准後取消當日訂單並退費）、
+`createRecommendation` / `listRecommendations` / `adminDeleteRecommendation`、
+`debtList` / `debtCreate`（以 `seatNo` 指定對象）/ `debtSettle`（僅新增者可核銷）/ `debtDelete`（僅新增者可刪除）、
+`getChangelog`。
+
+## 推播／AI／爬蟲
+
+`pushSubscribe` / `pushUnsubscribe`（S）、`adminGetPushStatus` / `adminBroadcast`（A）、
+`aiRecognizeMenu` / `aiRecognizeMonthlyMenu`（A；需 Gemini 或 OpenAI 金鑰，未設定時明確報錯）、
+`aiGetSettings` / `aiSaveSettings`（A；金鑰只存後端，不回傳）、
+`lunchCrawlVendors` / `lunchCrawlMenu`（A；雄中合作社午餐菜單網站，廠商清單＋PDF 再送 AI 辨識）。
+
+## 錯誤碼
+
+`INVALID_INPUT`（400）、`UNAUTHORIZED`（401）、`FORBIDDEN`（403）、`NOT_FOUND`（404）、
+`CONFLICT`（409，並發衝突／重複）、`LOCKED`（429，登入鎖定）、`CUTOFF_PASSED`、`CLOSED`、
+`INSUFFICIENT_BALANCE`、`NOT_CONFIGURED`（AI／推播未設定）、`NOT_SUPPORTED`（501）。
+伺服器未預期錯誤一律回 500 通用訊息，不洩漏內部細節。

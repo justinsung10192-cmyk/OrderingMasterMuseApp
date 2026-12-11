@@ -1,0 +1,20 @@
+name = "ordering-master-api"
+main = "worker/src/index.js"
+compatibility_date = "2026-12-01"
+
+# D1 資料庫：部署時由主代理建立並把 database_id 填回來
+# （本地驗證用 --local，不需要真實 database_id）
+[[d1_databases]]
+binding = "DB"
+database_name = "ordering-master-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Workers Cron Triggers：每小時跑一次提醒（訂餐開始補發、即將截止提醒、欠繳催繳）。
+# scheduled handler 已實作（worker/src/index.js）；VAPID 未設定時 runCron 會提早返回，不發送。
+[triggers]
+crons = ["0 * * * *"]
+
+[vars]
+APP_NAME = "OrderingMaster"
+TIMEZONE = "Asia/Taipei"
