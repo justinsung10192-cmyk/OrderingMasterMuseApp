@@ -26,6 +26,13 @@
 //   錢包已付部分先退回再重扣；請客額度（treat）以 sessions.treat_used_cents 為準，
 //   以 WHERE treat_used_cents = 舊值 更新，防超額請客。
 // - fn_topup 抵欠語意沿用舊最終版：只抵 order_date <= 今天的欠單（含今日場次），未來場次不抵。
+//
+// 2026-12-11 全系統健檢修正（H1）：原「快照 guard」在改單金額不變、多筆欠單其中一筆
+// 被併發改動等情境會部分提交後才丟 CONFLICT（錢與交易紀錄對不上）。改為「認領」式：
+// batch 第一句 UPDATE users 以 balance+version 認領並把所有前置條件（訂單 prior、
+// treat_used、無重複訂單等）寫進同一句 WHERE；其餘每句一律以 EXISTS(version=舊+1)
+// 為 guard。認領失敗（0 列）時整批皆 0 列、狀態完全沒變，可安全重試；認領成功時
+// 前置條件在同一交易快照下已成立，其餘每句必然生效。
 
 import { appError, uuid, nowMs, taipeiDateString } from './lib.js';
 import { qOne, stmt } from './db.js';
@@ -56,11 +63,26 @@ function txStmtGuarded(db, classId, userId, orderId, amountCents, kind, note, no
   return stmt(db, `INSERT INTO transactions (id, class_id, user_id, order_id, amount_cents, kind, note, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guardSql}`,
     [uuid(), classId, userId, orderId, amountCents, kind, note, now, ...guardParams]);
 }
+// 認領句：第一句更新餘額＋version，並檢查全部前置條件（extraCond）。
+function claimUser(db, { userId, oldBalance, oldVersion, newBalance, now, extraCond = '', extraParams = [] }) {
+  return stmt(db, `UPDATE users SET wallet_balance_cents = ?, version = version + 1, updated_at = ? WHERE id = ? AND wallet_balance_cents = ? AND version = ?${extraCond}`,
+    [newBalance, now, userId, oldBalance, oldVersion, ...extraParams]);
+}
+const claimGuard = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND version = ?)';
+// CONFLICT 自動重試（重讀快照再試）；DUPLICATE/其他錯誤不重試。
+export async function withConflictRetry(fn, tries = 3) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(); } catch (e) { if (e.code !== 'CONFLICT') throw e; last = e; }
+  }
+  throw last;
+}
 
 // 建立／更新訂單並結算。opts: {orderId|null, treatCoveredCents}
 // 回傳 {orderId, walletBalanceCents, paymentStatus}
-export async function settleOrder(db, { classId, userId, session, totalCents, walletPaidCents, pureMode, orderId, items, note, treatCoveredCents }) {
+export async function settleOrder(db, { classId, userId, session: sessionIn, totalCents, walletPaidCents, pureMode, orderId, items, note, treatCoveredCents }) {
   const user = await qOne(db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [userId, classId]);
+  const session = (await qOne(db, 'SELECT * FROM sessions WHERE id = ?', [sessionIn.id])) || sessionIn;
   if (!user) throw appError('USER_NOT_FOUND', '找不到使用者。');
   let oldWalletPaid = 0, oldPriorPaid = 0, oldTreat = 0, existing = null;
   if (orderId) {
@@ -82,31 +104,38 @@ export async function settleOrder(db, { classId, userId, session, totalCents, wa
   const newTreatUsed = Math.max(0, Number(session.treat_used_cents || 0) - oldTreat + treatCoveredCents);
   const now = nowMs();
   const newOrderId = existing ? existing.id : uuid();
-  const orderGuard = 'EXISTS (SELECT 1 FROM orders WHERE id = ? AND wallet_paid_cents = ?)';
-  const stmts = [];
+  const oldVersion = Number(user.version || 0);
+  const guardParams = [userId, oldVersion + 1];
+  // 認領句前置條件：改單要求訂單仍為讀到的狀態；新單要求尚無有效訂單；
+  // 請客要求 treat_used 仍為讀到的值。任一不成立 → 整批 0 列。
+  let extraCond = '', extraParams = [];
   if (existing) {
-    // 改單：訂單 UPDATE 要求餘額仍是讀到的舊值（快照一致），餘額 UPDATE 要求訂單已是新值。
-    stmts.push(stmt(db, 'UPDATE orders SET items_json = ?, total_cents = ?, prior_paid_cents = ?, wallet_paid_cents = ?, treat_covered_cents = ?, payment_status = ?, note = ?, updated_at = ? WHERE id = ? AND is_deleted = 0 AND wallet_paid_cents = ? AND prior_paid_cents = ? AND (SELECT wallet_balance_cents FROM users WHERE id = ?) = ?',
-      [JSON.stringify(items), totalCents, newPriorPaid, walletPaidCents, treatCoveredCents, status, note, now, existing.id, oldWalletPaid, oldPriorPaid, userId, oldBalance]));
+    extraCond += ' AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND is_deleted = 0 AND wallet_paid_cents = ? AND prior_paid_cents = ?)';
+    extraParams.push(existing.id, oldWalletPaid, oldPriorPaid);
   } else {
-    // 新單：INSERT ... SELECT 要求餘額仍是讀到的舊值、且該場次尚無訂單（快照一致）；
-    // 唯一索引兜底，萬一同時通過檢查，後者 UNIQUE 失敗 → 整批 rollback。
-    const treatCond = session.is_treat ? ' AND (SELECT treat_used_cents FROM sessions WHERE id = ?) = ?' : '';
-    const treatParams = session.is_treat ? [session.id, Number(session.treat_used_cents || 0)] : [];
-    stmts.push(stmt(db, `INSERT INTO orders (id, class_id, session_id, user_id, items_json, total_cents, prior_paid_cents, wallet_paid_cents, treat_covered_cents, payment_status, pickup_status, note, is_deleted, created_at, updated_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ? WHERE (SELECT wallet_balance_cents FROM users WHERE id = ?) = ? AND NOT EXISTS (SELECT 1 FROM orders WHERE session_id = ? AND user_id = ? AND is_deleted = 0)${treatCond}`,
-      [newOrderId, classId, session.id, userId, JSON.stringify(items), totalCents, newPriorPaid, walletPaidCents, treatCoveredCents, status, 'Pending', note, now, now, userId, oldBalance, session.id, userId, ...treatParams]));
+    extraCond += ' AND NOT EXISTS (SELECT 1 FROM orders WHERE session_id = ? AND user_id = ? AND is_deleted = 0)';
+    extraParams.push(session.id, userId);
   }
-  // 餘額 UPDATE：要求 balance = 舊值，且訂單已是新值（INSERT/UPDATE 已生效）。
-  stmts.push(stmt(db, `UPDATE users SET wallet_balance_cents = ?, updated_at = ? WHERE id = ? AND wallet_balance_cents = ? AND ${orderGuard}`,
-    [balance, now, userId, oldBalance, newOrderId, walletPaidCents]));
   if (session.is_treat) {
-    stmts.push(stmt(db, `UPDATE sessions SET treat_used_cents = ?, updated_at = ? WHERE id = ? AND treat_used_cents = ? AND ${orderGuard}`,
-      [newTreatUsed, now, session.id, Number(session.treat_used_cents || 0), newOrderId, walletPaidCents]));
+    extraCond += ' AND (SELECT treat_used_cents FROM sessions WHERE id = ?) = ?';
+    extraParams.push(session.id, Number(session.treat_used_cents || 0));
   }
-  if (oldWalletPaid > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, oldWalletPaid, 'Refund', '訂單修改退款', now, orderGuard, [newOrderId, walletPaidCents]));
-  if (walletPaidCents > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, -walletPaidCents, 'Wallet', '訂餐扣款', now, orderGuard, [newOrderId, walletPaidCents]));
-  if (totalCents - newPriorPaid > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, totalCents - newPriorPaid, 'Cash', '現金未繳', now, orderGuard, [newOrderId, walletPaidCents]));
-  if (treatCoveredCents > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, treatCoveredCents, 'Treat', '請客折抵', now, orderGuard, [newOrderId, walletPaidCents]));
+  const stmts = [claimUser(db, { userId, oldBalance, oldVersion, newBalance: balance, now, extraCond, extraParams })];
+  if (existing) {
+    stmts.push(stmt(db, `UPDATE orders SET items_json = ?, total_cents = ?, prior_paid_cents = ?, wallet_paid_cents = ?, treat_covered_cents = ?, payment_status = ?, note = ?, version = version + 1, updated_at = ? WHERE id = ? AND is_deleted = 0 AND ${claimGuard}`,
+      [JSON.stringify(items), totalCents, newPriorPaid, walletPaidCents, treatCoveredCents, status, note, now, existing.id, ...guardParams]));
+  } else {
+    stmts.push(stmt(db, `INSERT INTO orders (id, class_id, session_id, user_id, items_json, total_cents, prior_paid_cents, wallet_paid_cents, treat_covered_cents, payment_status, pickup_status, note, is_deleted, created_at, updated_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ? WHERE ${claimGuard}`,
+      [newOrderId, classId, session.id, userId, JSON.stringify(items), totalCents, newPriorPaid, walletPaidCents, treatCoveredCents, status, 'Pending', note, now, now, ...guardParams]));
+  }
+  if (session.is_treat) {
+    stmts.push(stmt(db, `UPDATE sessions SET treat_used_cents = ?, updated_at = ? WHERE id = ? AND ${claimGuard}`,
+      [newTreatUsed, now, session.id, ...guardParams]));
+  }
+  if (oldWalletPaid > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, oldWalletPaid, 'Refund', '訂單修改退款', now, claimGuard, guardParams));
+  if (walletPaidCents > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, -walletPaidCents, 'Wallet', '訂餐扣款', now, claimGuard, guardParams));
+  if (totalCents - newPriorPaid > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, totalCents - newPriorPaid, 'Cash', '現金未繳', now, claimGuard, guardParams));
+  if (treatCoveredCents > 0) stmts.push(txStmtGuarded(db, classId, userId, newOrderId, treatCoveredCents, 'Treat', '請客折抵', now, claimGuard, guardParams));
   try {
     await checkedBatch(db, stmts, 'settle');
   } catch (e) {
@@ -132,20 +161,20 @@ export async function refundOrder(db, { classId, userId, orderId, note = '訂單
   const now = nowMs();
   const oldBalance = Number(user.wallet_balance_cents || 0);
   const balance = oldBalance + refundWallet;
-  const deletedGuard = 'EXISTS (SELECT 1 FROM orders WHERE id = ? AND is_deleted = 1)';
+  const oldVersion = Number(user.version || 0);
+  const guardParams = [userId, oldVersion + 1];
   const stmts = [
-    // 訂單軟刪除：要求餘額仍是讀到的舊值
-    stmt(db, 'UPDATE orders SET is_deleted = 1, updated_at = ? WHERE id = ? AND is_deleted = 0 AND wallet_paid_cents = ? AND (SELECT wallet_balance_cents FROM users WHERE id = ?) = ?',
-      [now, orderId, refundWallet, userId, oldBalance]),
-    // 餘額退回：要求訂單已是已刪除狀態
-    stmt(db, `UPDATE users SET wallet_balance_cents = ?, updated_at = ? WHERE id = ? AND wallet_balance_cents = ? AND ${deletedGuard}`,
-      [balance, now, userId, oldBalance, orderId]),
+    claimUser(db, { userId, oldBalance, oldVersion, newBalance: balance, now,
+      extraCond: ' AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND is_deleted = 0 AND wallet_paid_cents = ? AND prior_paid_cents = ?)',
+      extraParams: [orderId, refundWallet, Number(order.prior_paid_cents || 0)] }),
+    stmt(db, `UPDATE orders SET is_deleted = 1, version = version + 1, updated_at = ? WHERE id = ? AND is_deleted = 0 AND ${claimGuard}`,
+      [now, orderId, ...guardParams]),
   ];
   if (session?.is_treat && Number(order.treat_covered_cents || 0) > 0) {
-    stmts.push(stmt(db, `UPDATE sessions SET treat_used_cents = MAX(0, treat_used_cents - ?), updated_at = ? WHERE id = ? AND ${deletedGuard}`,
-      [Number(order.treat_covered_cents || 0), now, session.id, orderId]));
+    stmts.push(stmt(db, `UPDATE sessions SET treat_used_cents = MAX(0, treat_used_cents - ?), updated_at = ? WHERE id = ? AND ${claimGuard}`,
+      [Number(order.treat_covered_cents || 0), now, session.id, ...guardParams]));
   }
-  if (refundWallet > 0) stmts.push(txStmtGuarded(db, classId, userId, orderId, refundWallet, 'Refund', note, now, deletedGuard, [orderId]));
+  if (refundWallet > 0) stmts.push(txStmtGuarded(db, classId, userId, orderId, refundWallet, 'Refund', note, now, claimGuard, guardParams));
   await checkedBatch(db, stmts, 'refund');
   return { walletBalanceCents: balance, refundedCents: refundTotal, refundedWalletCents: refundWallet };
 }
@@ -163,7 +192,9 @@ export async function topUp(db, { classId, userId, amountCents }) {
   const oldBalance = Number(user.wallet_balance_cents || 0);
   let remaining = amountCents, appliedToDebt = 0;
   const orderUpdates = [];
-  for (const o of unpaid.results || []) {
+  // 認領句需逐筆檢查 prior，bound parameter 上限 100 → 單次最多抵 40 筆最舊欠單，
+  // 其餘欠款留待下次儲值（remainingDebtCents 會如實回報）。
+  for (const o of (unpaid.results || []).slice(0, 40)) {
     if (remaining <= 0) break;
     const outstanding = Math.max(0, Number(o.total_cents) - Number(o.prior_paid_cents));
     if (outstanding <= 0) continue;
@@ -173,22 +204,23 @@ export async function topUp(db, { classId, userId, amountCents }) {
     orderUpdates.push({ order: o, apply, newPrior, status, oldPrior: Number(o.prior_paid_cents) });
     remaining -= apply; appliedToDebt += apply;
   }
+  const fullDebt = (unpaid.results || []).reduce((sum, o) => sum + Math.max(0, Number(o.total_cents) - Number(o.prior_paid_cents)), 0);
   const balance = oldBalance + remaining;
-  // 訂單 UPDATE 的餘額 guard 一律用最終餘額（batch 內快照一致：餘額 UPDATE 先執行，
-  // 訂單 UPDATE 的子查詢讀到的就是新餘額；若餘額 UPDATE 未生效，子查詢不符 → 全部 0 列）。
+  const oldVersion = Number(user.version || 0);
+  const guardParams = [userId, oldVersion + 1];
+  const extraCond = orderUpdates.map(() => ' AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND is_deleted = 0 AND prior_paid_cents = ?)').join('');
+  const extraParams = orderUpdates.flatMap((u) => [u.order.id, u.oldPrior]);
   const stmts = [
-    stmt(db, 'UPDATE users SET wallet_balance_cents = ?, updated_at = ? WHERE id = ? AND wallet_balance_cents = ?', [balance, now, userId, oldBalance]),
-    ...orderUpdates.map((u) => stmt(db, 'UPDATE orders SET prior_paid_cents = ?, payment_status = ?, updated_at = ? WHERE id = ? AND is_deleted = 0 AND prior_paid_cents = ? AND (SELECT wallet_balance_cents FROM users WHERE id = ?) = ?',
-      [u.newPrior, u.status, now, u.order.id, u.oldPrior, userId, balance])),
+    claimUser(db, { userId, oldBalance, oldVersion, newBalance: balance, now, extraCond, extraParams }),
+    ...orderUpdates.map((u) => stmt(db, `UPDATE orders SET prior_paid_cents = ?, payment_status = ?, version = version + 1, updated_at = ? WHERE id = ? AND is_deleted = 0 AND ${claimGuard}`,
+      [u.newPrior, u.status, now, u.order.id, ...guardParams])),
   ];
   for (const u of orderUpdates) {
-    stmts.push(txStmtGuarded(db, classId, userId, u.order.id, u.apply, 'Cash', '儲值抵欠款', now,
-      'EXISTS (SELECT 1 FROM orders WHERE id = ? AND prior_paid_cents = ?)', [u.order.id, u.newPrior]));
+    stmts.push(txStmtGuarded(db, classId, userId, u.order.id, u.apply, 'Cash', '儲值抵欠款', now, claimGuard, guardParams));
   }
-  stmts.push(txStmtGuarded(db, classId, userId, null, amountCents, 'TopUp', '儲值', now,
-    '(SELECT wallet_balance_cents FROM users WHERE id = ?) = ?', [userId, balance]));
+  stmts.push(txStmtGuarded(db, classId, userId, null, amountCents, 'TopUp', '儲值', now, claimGuard, guardParams));
   await checkedBatch(db, stmts, 'topup');
-  return { walletBalanceCents: balance, appliedToDebtCents: appliedToDebt, remainingDebtCents: 0 };
+  return { walletBalanceCents: balance, appliedToDebtCents: appliedToDebt, remainingDebtCents: Math.max(0, fullDebt - appliedToDebt) };
 }
 
 // 現金結清多筆訂單：先以錢包餘額抵，不足收現金（舊 fn_settle_cash 語意）
@@ -212,15 +244,17 @@ export async function settleCash(db, { classId, userId, orderIds }) {
     walletBalance -= useWallet; walletUsed += useWallet; settled += outstanding;
   }
   if (!plan.length) throw appError('INVALID_INPUT', '沒有可結清的訂單。');
-  const stmts = [
-    stmt(db, 'UPDATE users SET wallet_balance_cents = ?, updated_at = ? WHERE id = ? AND wallet_balance_cents = ?', [walletBalance, now, userId, oldBalance]),
-  ];
+  if (plan.length > 40) throw appError('INVALID_INPUT', '單次最多結清 40 筆訂單，請分批操作。');
+  const oldVersion = Number(user.version || 0);
+  const guardParams = [userId, oldVersion + 1];
+  const extraCond = plan.map(() => ' AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND is_deleted = 0 AND prior_paid_cents = ?)').join('');
+  const extraParams = plan.flatMap((p) => [p.oid, Number(p.o.prior_paid_cents)]);
+  const stmts = [claimUser(db, { userId, oldBalance, oldVersion, newBalance: walletBalance, now, extraCond, extraParams })];
   for (const p of plan) {
-    stmts.push(stmt(db, 'UPDATE orders SET prior_paid_cents = ?, wallet_paid_cents = wallet_paid_cents + ?, payment_status = ?, updated_at = ? WHERE id = ? AND is_deleted = 0 AND prior_paid_cents = ? AND (SELECT wallet_balance_cents FROM users WHERE id = ?) = ?',
-      [p.newPrior, p.useWallet, p.status, now, p.oid, Number(p.o.prior_paid_cents), userId, walletBalance]));
+    stmts.push(stmt(db, `UPDATE orders SET prior_paid_cents = ?, wallet_paid_cents = wallet_paid_cents + ?, payment_status = ?, version = version + 1, updated_at = ? WHERE id = ? AND is_deleted = 0 AND ${claimGuard}`,
+      [p.newPrior, p.useWallet, p.status, now, p.oid, ...guardParams]));
     if (p.useWallet > 0) {
-      stmts.push(txStmtGuarded(db, classId, userId, p.oid, -p.useWallet, 'Wallet', '現金結清（錢包抵扣）', now,
-        'EXISTS (SELECT 1 FROM orders WHERE id = ? AND prior_paid_cents = ?)', [p.oid, p.newPrior]));
+      stmts.push(txStmtGuarded(db, classId, userId, p.oid, -p.useWallet, 'Wallet', '現金結清（錢包抵扣）', now, claimGuard, guardParams));
     }
   }
   await checkedBatch(db, stmts, 'settle-cash');

@@ -19,7 +19,7 @@ const $$ = (s, r) => [...(r || document).querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const money = (n) => '$' + (Math.round(Number(n || 0) * 100) / 100).toLocaleString('zh-Hant-TW');
 const state = {
-  token: localStorage.getItem('meal.token') || '',
+  token: (() => { try { return localStorage.getItem('meal.token') || ''; } catch (_) { return ''; } })(),
   user: null, boot: null, view: 'order', adminTab: 'dashboard',
   config: null, sessionDetail: null, selections: {}, note: '',
   wallet: null, votes: null, calendar: null, changelog: [],
@@ -28,7 +28,12 @@ const state = {
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
 async function api(action, data = {}) {
-  const res = await fetch(API_BASE + '/api/gas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token: state.token }) });
+  let res;
+  try {
+    res = await fetch(API_BASE + '/api/gas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token: state.token }), signal: AbortSignal.timeout(30000) });
+  } catch (e) {
+    throw new Error(e?.name === 'TimeoutError' || e?.name === 'AbortError' ? '連線逾時，請檢查網路後再試。' : '無法連線到伺服器，請檢查網路後再試。');
+  }
   let j;
   try { j = await res.json(); } catch { throw new Error('伺服器回應異常，請稍後再試。'); }
   if (!j.ok) { const e = new Error(j.error || '操作失敗。'); e.code = j.code; throw e; }
@@ -69,7 +74,7 @@ function renderLogin() {
       else localStorage.removeItem('meal.remember');
       if (r.user.mustChangePassword) { renderSetup(); return; }
       await bootstrap(); navigate('order');
-    } catch (e) { $('#login-err').textContent = e.code === 'LOCKED' ? e.message : '座號或密碼不正確。'; }
+    } catch (e) { $('#login-err').textContent = e.code ? e.message : '無法連線到伺服器，請檢查網路後再試。'; }
   };
   $('#login-pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btn-login').click(); });
 }
@@ -135,9 +140,10 @@ function startCountdowns() {
 async function navigate(view) {
   state.view = view;
   render();
-  if (view === 'vote') { if (!state.votes) state.votes = await api('getVotes').catch(() => null); state.myRecos = await api('listRecommendations').catch(() => ({ recommendations: [] })); }
-  if (view === 'wallet') { if (!state.wallet) state.wallet = await api('getWalletHistory').catch(() => null); state.debts = await api('debtList').catch(() => ({ debts: [] })); }
-  if (view === 'calendar') { state.calMonth = state.calMonth || new Date().toISOString().slice(0, 7); state.calendar = await api('calendarList', { month: state.calMonth }).catch(() => null); state.myLeaves = await api('listLeave').catch(() => ({ leaves: [] })); }
+  const loadErr = (e) => { toast(`載入失敗：${e.message}（可切換分頁或按重新整理重試）`); return null; };
+  if (view === 'vote') { if (!state.votes) state.votes = await api('getVotes').catch(loadErr); state.myRecos = await api('listRecommendations').catch(() => ({ recommendations: [] })); }
+  if (view === 'wallet') { if (!state.wallet) state.wallet = await api('getWalletHistory').catch(loadErr); state.debts = await api('debtList').catch(() => ({ debts: [] })); }
+  if (view === 'calendar') { state.calMonth = state.calMonth || new Date().toISOString().slice(0, 7); state.calendar = await api('calendarList', { month: state.calMonth }).catch(loadErr); state.myLeaves = await api('listLeave').catch(() => ({ leaves: [] })); }
   if (view === 'settings' && !state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || [];
   if (view === 'admin') await loadAdminTab(state.adminTab);
   render();
@@ -262,7 +268,8 @@ async function openSession(sessionId, adminSeat) {
       if (!selections.length) { toast('請至少選一個品項。'); return; }
       const btn = $('#btn-submit-order'); btn.disabled = true;
       try {
-        const r = await api(adminSeat ? 'adminEditOrder' : (existing ? 'updateOrder' : 'placeOrder'), adminSeat ? { sessionId, seatNo: adminSeat, selections, note: $('#order-note').value.trim() } : { sessionId, selections, note: $('#order-note').value.trim() });
+        if (!btn.dataset.idem) btn.dataset.idem = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+        const r = await api(adminSeat ? 'adminEditOrder' : (existing ? 'updateOrder' : 'placeOrder'), adminSeat ? { sessionId, seatNo: adminSeat, selections, note: $('#order-note').value.trim() } : { sessionId, selections, note: $('#order-note').value.trim(), idempotencyKey: btn.dataset.idem });
         toast(existing ? '訂單已修改。' : '訂單已送出。'); closeModal(); await bootstrap(); render();
         if (r.paymentStatus === 'UnpaidCash' || r.paymentStatus === 'PartiallyPaid') toast('此筆需現金繳費，請記得繳交。');
       } catch (e) { toast(e.message); btn.disabled = false; }
@@ -305,7 +312,7 @@ function renderWallet() {
   <div class="card"><h2>自訂欠費</h2><p class="muted">記錄同學之間的借貸（例如先幫付午餐錢）。</p>
     <div class="row"><input id="debt-seat" class="field" placeholder="對方座號" style="flex:1"><input id="debt-amt" class="field" inputmode="numeric" placeholder="金額" style="flex:1"><input id="debt-note" class="field" placeholder="備註" style="flex:2"></div>
     <button class="btn secondary block" data-action="debt-add">新增欠費（對方欠我）</button>
-    <div id="debt-list" class="small" style="margin-top:8px">${(state.debts?.debts || []).map((d) => `<p>${d.mine ? d.debtorSeat + ' ' + esc(d.debtorName) + ' 欠我' : esc(d.creditorSeat) + ' ' + esc(d.creditorName) + '（我欠對方）'}：${money(d.amount)} · ${esc(d.note || '')} · ${d.status === 'Settled' ? '已核銷' : '待還'} ${d.mine && d.status !== 'Settled' ? `<button class="btn secondary" data-action="debt-settle" data-id="${esc(d.id)}">核銷</button>` : ''} ${d.mine ? `<button class="btn danger" data-action="debt-del" data-id="${esc(d.id)}">刪除</button>` : ''}</p>`).join('') || '目前沒有欠費紀錄。'}</div></div>`;
+    <div id="debt-list" class="small" style="margin-top:8px">${(state.debts?.debts || []).map((d) => `<p>${d.mine ? esc(d.debtorSeat) + ' ' + esc(d.debtorName) + ' 欠我' : esc(d.creditorSeat) + ' ' + esc(d.creditorName) + '（我欠對方）'}：${money(d.amount)} · ${esc(d.note || '')} · ${d.status === 'Settled' ? '已核銷' : '待還'} ${d.mine && d.status !== 'Settled' ? `<button class="btn secondary" data-action="debt-settle" data-id="${esc(d.id)}">核銷</button>` : ''} ${d.mine ? `<button class="btn danger" data-action="debt-del" data-id="${esc(d.id)}">刪除</button>` : ''}</p>`).join('') || '目前沒有欠費紀錄。'}</div></div>`;
 }
 async function showMyQr(type) {
   const isPay = type === 'pay';
@@ -669,7 +676,8 @@ function pickFile(accept) {
   return new Promise((resolve) => { const input = document.createElement('input'); input.type = 'file'; input.accept = accept || '*/*'; input.onchange = () => resolve(input.files?.[0] || null); input.click(); });
 }
 function downloadCsv(filename, header, rows) {
-  const csv = header + '\n' + rows.map((r) => r.map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+  const cell = (c) => { let v = String(c ?? ''); if (/^[=+\-@\t\r]/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; };
+  const csv = header + '\n' + rows.map((r) => r.map(cell).join(',')).join('\n');
   const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv' }); const url = URL.createObjectURL(blob);
   const link = document.createElement('a'); link.href = url; link.download = filename; link.click(); URL.revokeObjectURL(url);
 }
@@ -696,10 +704,10 @@ document.addEventListener('click', async (e) => {
   const tabBtn = e.target.closest('[data-admin-tab]');
   if (tabBtn) { await loadAdminTab(tabBtn.dataset.adminTab); render(); return; }
   const sessionBtn = e.target.closest('[data-session]');
-  if (sessionBtn) { await openSession(sessionBtn.dataset.session); return; }
+  if (sessionBtn) { try { await openSession(sessionBtn.dataset.session); } catch (err) { toast(err.message); } return; }
   const voteBtn = e.target.closest('[data-vote]');
   if (voteBtn) {
-    try { await api(voteBtn.textContent.includes('撤票') ? 'removeVote' : 'castVote', { storeId: voteBtn.dataset.vote }); state.votes = await api('getVotes'); render(); } catch (err) { toast(err.message); }
+    try { const r = await api(voteBtn.textContent.includes('撤票') ? 'removeVote' : 'castVote', { storeId: voteBtn.dataset.vote }); if (state.votes) { state.votes.myVotes = r.myVotes; state.votes.tally = r.tally; } render(); } catch (err) { toast(err.message); }
     return;
   }
   const act = e.target.closest('[data-action]');
@@ -728,9 +736,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'activity-more') { const cur = state.admin.activity?.logs || []; const more = await api('adminGetActivityLog', { limit: 50, offset: cur.length }); if (!(more.logs || []).length) { toast('沒有更多紀錄。'); return; } state.admin.activity = { logs: [...cur, ...more.logs] }; render(); }
     else if (a === 'export-activity') {
       const logs = state.admin.activity?.logs || [];
-      const csv = '時間,類型,座號,姓名,金額\n' + logs.map((l) => `${new Date(l.createdAt).toISOString()},${l.actionLabel || l.action},${l.actorSeatNo || ''},${l.actorName || ''},${l.amount != null ? l.amount : ''}`).join('\n');
-      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv' }); const url = URL.createObjectURL(blob);
-      const link = document.createElement('a'); link.href = url; link.download = 'activity.csv'; link.click(); URL.revokeObjectURL(url);
+      downloadCsv('activity.csv', '時間,類型,座號,姓名,金額', logs.map((l) => [new Date(l.createdAt).toISOString(), l.actionLabel || l.action, l.actorSeatNo || '', l.actorName || '', l.amount != null ? l.amount : '']));
     }
     else if (a === 'leave') {
       openModal(`<h2>申請請假</h2><label class="lbl">日期</label><input id="leave-date" type="date" class="field"><label class="lbl">原因</label><input id="leave-reason" class="field" maxlength="200"><button class="btn block" id="btn-leave-go">送出申請</button><button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
@@ -1039,7 +1045,7 @@ document.addEventListener('change', async (e) => {
 });
 document.addEventListener('visibilitychange', async () => { if (!document.hidden && state.user) { await bootstrap().catch(() => {}); render(); } });
 (async function init() {
-  try { state.config = await api('getPublicConfig'); } catch (e) { $('#app').innerHTML = `<div class="main"><div class="card"><h2>無法連線</h2><p class="muted">後端 API 目前無法連線（${esc(e.message)}）。請確認 Worker 已部署且 API 位址正確。</p></div></div>`; return; }
+  try { state.config = await api('getPublicConfig'); } catch (e) { $('#app').innerHTML = `<div class="main"><div class="card"><h2>無法連線</h2><p class="muted">後端 API 目前無法連線（${esc(e.message)}）。</p><button class="btn block" onclick="location.reload()">重新連線</button></div></div>`; return; }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   if (state.token) {
     try { await bootstrap(); navigate('order'); return; } catch { setToken(''); }

@@ -74,10 +74,18 @@ export function parseCutoff(value) {
   const raw = String(value || '').trim();
   if (!raw) return null;
   if (/[zZ]$|[+-]\d{2}:\d{2}$/.test(raw)) { const t = new Date(raw).getTime(); return Number.isFinite(t) ? t : null; }
-  // datetime-local：YYYY-MM-DDTHH:MM，視為台灣時間
+  // datetime-local：YYYY-MM-DDTHH:MM，視為台灣時間；日期須真實存在、時分須在範圍內
   const mm = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
   if (!mm) return null;
-  return taipeiLocalToMs(`${mm[1]}-${mm[2]}-${mm[3]}`, `${mm[4]}:${mm[5]}`);
+  const dateStr = `${mm[1]}-${mm[2]}-${mm[3]}`;
+  if (!isValidDateStr(dateStr) || Number(mm[4]) > 23 || Number(mm[5]) > 59) return null;
+  return taipeiLocalToMs(dateStr, `${mm[4]}:${mm[5]}`);
+}
+// 嚴格 HH:mm（00:00–23:59）；不合法回 null
+export function reqTime(v) {
+  const m = String(v ?? '').trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return null;
+  return `${String(Number(m[1])).padStart(2, '0')}:${m[2]}`;
 }
 // 週一為週首的週標籤 YYYY-Www（以台北日期為準）
 export function mondayOf(dateStr) {
@@ -139,7 +147,7 @@ export async function hashPassword(password, saltHex) {
   return [...new Uint8Array(bits)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 export async function createPassword(password) {
-  if (!password || String(password).length < 8) throw appError('WEAK_PASSWORD', '密碼至少須為 8 個字元。');
+  if (!password || String(password).length < 8 || String(password).length > 128) throw appError('WEAK_PASSWORD', '密碼須為 8–128 個字元。');
   const salt = randomHex(16);
   return { salt, hash: await hashPassword(password, salt) };
 }
@@ -151,21 +159,60 @@ export async function verifyPassword(user, password) {
 
 // ---- 輸入驗證 ----
 export function reqStr(v, max = 200) {
-  const s = String(v ?? '').trim();
+  if (v === undefined || v === null) return '';
+  if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v))) throw appError('INVALID_INPUT', '輸入格式不正確。');
+  const s = String(v).trim();
   if (s.length > max) throw appError('INVALID_INPUT', '輸入過長。');
   return s;
 }
 export function reqInt(v, min, max, name = '數值') {
+  if (typeof v === 'boolean' || Array.isArray(v) || (v !== null && typeof v === 'object')) throw appError('INVALID_INPUT', `${name}不正確。`);
   const n = Number(v);
   if (!Number.isInteger(n) || n < min || n > max) throw appError('INVALID_INPUT', `${name}不正確。`);
   return n;
+}
+// 金額（元）→ 整數分：只接受數字或數字字串、至多 2 位小數；布林/陣列/物件/NaN 一律拒絕
+export function reqMoney(v, { min = 0, max = 10000000, allowZero = false, allowNegative = false, name = '金額' } = {}) {
+  if (typeof v !== 'number' && typeof v !== 'string') throw appError('INVALID_INPUT', `${name}不正確。`);
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw appError('INVALID_INPUT', `${name}不正確。`);
+  const cents = Math.round(n * 100);
+  if (Math.abs(n * 100 - cents) > 1e-6) throw appError('INVALID_INPUT', `${name}至多到小數第二位。`);
+  if (!allowNegative && cents < 0) throw appError('INVALID_INPUT', `${name}不可為負。`);
+  if (!allowZero && cents === 0) throw appError('INVALID_INPUT', `${name}不可為 0。`);
+  if (cents < min || cents > max) throw appError('INVALID_INPUT', `${name}超出允許範圍。`);
+  return cents;
+}
+// 布林欄位嚴格檢查：字串 "false" 不可被當成 true
+export function reqBool(v, def = false, name = '選項') {
+  if (v === undefined || v === null) return def;
+  if (typeof v !== 'boolean') throw appError('INVALID_INPUT', `${name}格式不正確。`);
+  return v;
+}
+// 客製選項正規化：元素須為物件、名稱非空、價格整數分且 >= 0（防浮點/負價混入）
+export function normalizeOptions(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw appError('INVALID_INPUT', '客製選項格式不正確。');
+  return raw.slice(0, 30).map((o) => {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) throw appError('INVALID_INPUT', '客製選項格式不正確。');
+    const name = reqStr(o.name, 40);
+    if (!name) throw appError('INVALID_INPUT', '客製選項名稱不可空白。');
+    const priceCents = o.priceCents !== undefined ? reqInt(o.priceCents, 0, 10000000, '選項價格') : reqMoney(o.price ?? 0, { allowZero: true, name: '選項價格' });
+    return { name, priceCents, required: reqBool(o.required, false, '必選設定'), group: reqStr(o.group || '', 40) };
+  });
 }
 export function reqId(v, name = 'id') {
   const s = reqStr(v, 64);
   if (!s) throw appError('INVALID_INPUT', `${name}不正確。`);
   return s;
 }
-export function isValidDateStr(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')) && !Number.isNaN(Date.parse(s + 'T00:00:00Z')); }
+export function isValidDateStr(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
 
 // ---- 訂單金額計算（不信任前端金額；與舊 serialize.computeOrderItems 同規則）----
 export function computeOrderItems(menuItems, selections) {
@@ -174,15 +221,16 @@ export function computeOrderItems(menuItems, selections) {
   const byId = new Map(menuItems.map((i) => [String(i.id), i]));
   const used = new Set();
   const items = selections.map((sel) => {
+    if (!sel || typeof sel !== 'object' || Array.isArray(sel)) throw appError('INVALID_INPUT', '餐點資料不正確。');
     const itemId = String(sel?.itemId || '');
-    const quantity = Number(sel?.quantity);
+    const quantity = typeof sel?.quantity === 'boolean' ? NaN : Number(sel?.quantity);
     const item = byId.get(itemId);
     if (!item) throw appError('INVALID_INPUT', '餐點資料不正確。');
     if (used.has(itemId)) throw appError('INVALID_INPUT', '相同餐點請直接調整數量。');
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) throw appError('INVALID_INPUT', '每項餐點數量須為 1–99。');
     used.add(itemId);
     const options = Array.isArray(item.options) ? item.options : [];
-    const optionIndexes = Array.isArray(sel?.optionIndexes) ? sel.optionIndexes.map(Number) : [];
+    const optionIndexes = Array.isArray(sel?.optionIndexes) ? sel.optionIndexes.map((x) => (typeof x === 'boolean' || x === null || typeof x === 'object' ? NaN : Number(x))) : [];
     if (new Set(optionIndexes).size !== optionIndexes.length) throw appError('INVALID_INPUT', '客製選項不可重複選擇。');
     const requiredGroups = new Map();
     options.forEach((o, idx) => { if (o?.required && o?.group) { if (!requiredGroups.has(o.group)) requiredGroups.set(o.group, []); requiredGroups.get(o.group).push(idx); } });
@@ -190,11 +238,14 @@ export function computeOrderItems(menuItems, selections) {
       if (idxs.filter((i) => optionIndexes.includes(i)).length !== 1) throw appError('INVALID_INPUT', `「${item.name}」的必選選項「${group}」請擇一。`);
     }
     const chosen = optionIndexes.map((idx) => {
-      const o = options[idx];
+      const o = Number.isInteger(idx) ? options[idx] : null;
       if (!o) throw appError('INVALID_INPUT', '客製選項資料不正確。');
-      return { name: o.name, priceCents: Number(o.priceCents ?? Math.round(Number(o.price || 0) * 100)) };
+      const priceCents = Number(o.priceCents ?? Math.round(Number(o.price || 0) * 100));
+      if (!Number.isInteger(priceCents) || priceCents < 0) throw appError('INVALID_INPUT', '客製選項價格不正確。');
+      return { name: o.name, priceCents };
     });
     const unitCents = Number(item.price_cents) + chosen.reduce((s, o) => s + o.priceCents, 0);
+    if (!Number.isInteger(unitCents)) throw appError('INVALID_INPUT', '餐點金額不正確。');
     if (unitCents < 0) throw appError('INVALID_INPUT', '餐點金額不正確。');
     return { itemId, itemName: item.dish ? `${item.name}（${item.dish}）` : item.name, quantity, unitPriceCents: unitCents, lineTotalCents: unitCents * quantity, options: chosen };
   });

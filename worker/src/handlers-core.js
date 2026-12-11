@@ -8,10 +8,10 @@
 //   解析時先以 code_hash 或 pin_hash 找「該筆」紀錄，再比對 user_id；
 //   同一 PIN 有多筆 Pending 時視為 ambiguous 而拒絕，必須改用 QR 或座號查詢；
 //   每筆紀錄失敗嘗試 >= 5 次即作廢；PIN 與 code 皆 5 分鐘效期、一次有效。
-import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, mondayOf, weekDates, parseCutoff, taipeiLocalToMs, computeOrderItems, reqStr, reqInt, reqId, isValidDateStr, centsToDollars } from './lib.js';
+import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, mondayOf, weekDates, parseCutoff, taipeiLocalToMs, computeOrderItems, reqStr, reqInt, reqId, reqMoney, reqBool, normalizeOptions, isValidDateStr, centsToDollars } from './lib.js';
 import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, outstandingCents, stmt } from './db.js';
 import { createSession, destroySession, bumpAuthVersion, checkLoginLock, recordLoginFail, clearLoginFails, createPassword, verifyPassword, DEFAULT_PASSWORD } from './auth.js';
-import { settleOrder, refundOrder, topUp, settleCash } from './money.js';
+import { settleOrder, refundOrder, topUp, settleCash, withConflictRetry } from './money.js';
 
 const CLASS_ID = 'demo';
 const VOTES_PER_WEEK = 3; // 預設值；實際上限讀 classes.votes_per_week（管理設定）
@@ -83,7 +83,7 @@ export const coreActions = {
     const studentName = reqStr(data.studentName, 24);
     if (!studentName) throw appError('INVALID_INPUT', '請填寫你的姓名。');
     const password = String(data.password || '');
-    if (password.length < 8) throw appError('WEAK_PASSWORD', '密碼至少須為 8 個字元。');
+    if (password.length < 8 || password.length > 128) throw appError('WEAK_PASSWORD', '密碼須為 8–128 個字元。');
     if (password === DEFAULT_PASSWORD) throw appError('WEAK_PASSWORD', '新密碼不可與預設密碼相同，請改用其他密碼。');
     const { salt, hash } = await createPassword(password);
     await qRun(ctx.db, 'UPDATE users SET student_name = ?, password_hash = ?, salt = ?, must_change_password = 0, updated_at = ? WHERE id = ?', [studentName, hash, salt, nowMs(), ctx.user.id]);
@@ -102,7 +102,7 @@ export const coreActions = {
   async changePassword(data, ctx) {
     if (!(await verifyPassword(ctx.user, String(data.oldPassword || '')))) throw appError('INVALID_CREDENTIALS', '目前密碼不正確。', 401);
     const newPassword = String(data.newPassword || '');
-    if (newPassword.length < 8) throw appError('WEAK_PASSWORD', '新密碼至少須為 8 個字元。');
+    if (newPassword.length < 8 || newPassword.length > 128) throw appError('WEAK_PASSWORD', '新密碼須為 8–128 個字元。');
     if (newPassword === DEFAULT_PASSWORD) throw appError('WEAK_PASSWORD', '新密碼不可與預設密碼相同，請改用其他密碼。');
     const { salt, hash } = await createPassword(newPassword);
     await qRun(ctx.db, 'UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?', [hash, salt, nowMs(), ctx.user.id]);
@@ -126,11 +126,11 @@ export const coreActions = {
     const to = new Date(today + 'T00:00:00Z'); to.setUTCDate(to.getUTCDate() + 21);
     const [sessions, myOrders, stores, myVotes, allVotes, holidays, announcement] = await Promise.all([
       qAll(ctx.db, `SELECT s.*, st.name AS store_name FROM sessions s JOIN stores st ON st.id = s.store_id WHERE s.class_id = ? AND s.is_deleted = 0 AND s.order_date >= ? AND s.order_date <= ? ORDER BY s.order_date ASC, s.cutoff_at ASC LIMIT 200`, [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
-      qAll(ctx.db, 'SELECT * FROM orders WHERE class_id = ? AND user_id = ? AND is_deleted = 0 ORDER BY created_at DESC LIMIT 100', [classId, user.id]),
+      qAll(ctx.db, `SELECT o.* FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.user_id = ? AND o.is_deleted = 0 AND s.order_date >= ? AND s.order_date <= ? ORDER BY o.created_at DESC LIMIT 100`, [classId, user.id, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
       qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ? AND is_deleted = 0 AND is_active = 1 ORDER BY sort_order ASC', [classId]),
       qAll(ctx.db, 'SELECT * FROM votes WHERE class_id = ? AND user_id = ? AND week_label = ?', [classId, user.id, voteWeek]),
       qAll(ctx.db, 'SELECT store_id FROM votes WHERE class_id = ? AND week_label = ?', [classId, voteWeek]),
-      qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ?', [classId]),
+      qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date <= ?', [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
       getSetting(ctx.db, classId, 'announcement', ''),
     ]);
     // 單一查詢取場次菜單（舊系統 getBootstrap 不含菜單；場次詳情另由 getSession 取）
@@ -181,25 +181,34 @@ export const coreActions = {
     const netTotal = Math.max(0, computed.totalCents - treatCoveredCents);
     let walletPaid = 0, cashOutstanding = 0;
     if (pureMode) walletPaid = netTotal;
-    else if (data.useWallet !== false) { walletPaid = Math.min(balanceCents, netTotal); cashOutstanding = netTotal - walletPaid; }
+    else if (reqBool(data.useWallet, true, '使用錢包')) { walletPaid = Math.min(balanceCents, netTotal); cashOutstanding = netTotal - walletPaid; }
     else cashOutstanding = netTotal;
-    // 冪等鍵：重複提交不重複扣款（舊系統無此保護）
-    if (data.idempotencyKey) {
-      const prev = await qOne(ctx.db, 'SELECT response_json FROM idempotency_keys WHERE key = ? AND user_id = ?', [String(data.idempotencyKey), ctx.user.id]);
-      if (prev) return JSON.parse(prev.response_json);
+    // 冪等鍵：先佔位再結算，併發同鍵只有一筆能進結算；完成後寫入結果供重送回放。
+    let idemKey = null;
+    if (data.idempotencyKey !== undefined && data.idempotencyKey !== null && data.idempotencyKey !== '') {
+      if (typeof data.idempotencyKey !== 'string' || data.idempotencyKey.length > 128) throw appError('INVALID_INPUT', '冪等鍵格式不正確。');
+      idemKey = `${ctx.user.id}:${data.idempotencyKey}`;
+      const prev = await qOne(ctx.db, 'SELECT response_json FROM idempotency_keys WHERE key = ? AND user_id = ?', [idemKey, ctx.user.id]);
+      if (prev?.response_json && prev.response_json !== 'PENDING') return JSON.parse(prev.response_json);
+      if (prev) throw appError('CONFLICT', '相同請求處理中，請稍後再試。', 409);
+      try {
+        await qRun(ctx.db, "INSERT INTO idempotency_keys (key, user_id, response_json, created_at) VALUES (?, ?, 'PENDING', ?)", [idemKey, ctx.user.id, nowMs()]);
+      } catch (e) {
+        if (String(e.message || '').includes('UNIQUE')) throw appError('CONFLICT', '相同請求處理中，請稍後再試。', 409);
+        throw e;
+      }
     }
     let result;
     try {
-      result = await settleOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: null, items: computed.items, note, treatCoveredCents });
+      result = await withConflictRetry(() => settleOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: null, items: computed.items, note, treatCoveredCents }));
     } catch (e) {
-      if (e.code === 'CONFLICT') throw e;
-      // UNIQUE 約束觸發 = 已有訂單（競態下重複下單）
+      if (idemKey) await qRun(ctx.db, 'DELETE FROM idempotency_keys WHERE key = ?', [idemKey]).catch(() => {});
       if (String(e.message || '').includes('UNIQUE constraint failed')) throw appError('DUPLICATE', '此場次已有訂單，請直接修改。', 409);
       throw e;
     }
     await audit(ctx.db, ctx.classId, ctx.user.id, 'placeOrder', 'order', result.orderId, { totalCents: computed.totalCents });
     const out = { ok: true, orderId: result.orderId, walletBalance: money(result.walletBalanceCents), paymentStatus: result.paymentStatus };
-    if (data.idempotencyKey) await qRun(ctx.db, 'INSERT OR IGNORE INTO idempotency_keys (key, user_id, response_json, created_at) VALUES (?, ?, ?, ?)', [String(data.idempotencyKey), ctx.user.id, JSON.stringify(out), nowMs()]);
+    if (idemKey) await qRun(ctx.db, 'UPDATE idempotency_keys SET response_json = ? WHERE key = ?', [JSON.stringify(out), idemKey]);
     return out;
   },
   async updateOrder(data, ctx) {
@@ -218,11 +227,11 @@ export const coreActions = {
     let walletPaid = 0, cashOutstanding = 0;
     if (pureMode) walletPaid = netTotal;
     else {
-      walletPaid = data.useWallet !== false ? Math.min(balanceCents, netTotal) : 0;
+      walletPaid = reqBool(data.useWallet, true, '使用錢包') ? Math.min(balanceCents, netTotal) : 0;
       if (walletPaidSoFar > 0) walletPaid = Math.max(walletPaid, Math.min(walletPaidSoFar, netTotal));
       cashOutstanding = netTotal - walletPaid;
     }
-    const result = await settleOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: existing.id, items: computed.items, note, treatCoveredCents });
+    const result = await withConflictRetry(() => settleOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: existing.id, items: computed.items, note, treatCoveredCents }));
     await audit(ctx.db, ctx.classId, ctx.user.id, 'updateOrder', 'order', result.orderId, { totalCents: computed.totalCents });
     return { ok: true, orderId: result.orderId, walletBalance: money(result.walletBalanceCents), paymentStatus: result.paymentStatus };
   },
@@ -240,14 +249,14 @@ export const coreActions = {
     if (session.cutoff_at < nowMs()) throw appError('CUTOFF_PASSED', '已超過截止時間，無法刪除訂單。');
     const existing = await qOne(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND user_id = ? AND is_deleted = 0', [session.id, ctx.user.id]);
     if (!existing) throw appError('NOT_FOUND', '找不到訂單。');
-    const result = await refundOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, orderId: existing.id });
+    const result = await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, orderId: existing.id }));
     await audit(ctx.db, ctx.classId, ctx.user.id, 'deleteOrder', 'order', existing.id, { refundedCents: result.refundedCents });
     return { ok: true, walletBalance: money(result.walletBalanceCents), refunded: money(result.refundedCents) };
   },
   async adminCancelOrder(data, ctx) {
     const order = await qOne(ctx.db, 'SELECT * FROM orders WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.orderId), ctx.classId]);
     if (!order) throw appError('NOT_FOUND', '找不到訂單。');
-    const result = await refundOrder(ctx.db, { classId: ctx.classId, userId: order.user_id, orderId: order.id });
+    const result = await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: order.user_id, orderId: order.id }));
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminCancelOrder', 'order', order.id, { refundedCents: result.refundedCents });
     return { ok: true, refunded: money(result.refundedCents), walletBalance: money(result.walletBalanceCents) };
   },
@@ -289,92 +298,106 @@ export const coreActions = {
     let walletPaid = 0;
     if (pureMode) walletPaid = netTotal;
     else {
-      walletPaid = data.useWallet !== false ? Math.min(balanceCents, netTotal) : 0;
+      walletPaid = reqBool(data.useWallet, true, '使用錢包') ? Math.min(balanceCents, netTotal) : 0;
       if (walletPaidSoFar > 0) walletPaid = Math.max(walletPaid, Math.min(walletPaidSoFar, netTotal));
     }
-    const result = await settleOrder(ctx.db, { classId: ctx.classId, userId: user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: existing?.id || null, items: computed.items, note, treatCoveredCents });
+    const result = await withConflictRetry(() => settleOrder(ctx.db, { classId: ctx.classId, userId: user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: existing?.id || null, items: computed.items, note, treatCoveredCents }));
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminEditOrder', 'order', result.orderId, { seatNo: user.seat_no });
     return { ok: true, orderId: result.orderId, walletBalance: money(result.walletBalanceCents), paymentStatus: result.paymentStatus, seatNo: user.seat_no || user.student_no, name: user.student_name };
   },
 
   // ---- 錢包 ----
   async getWalletHistory(_data, ctx) {
-    const page = Math.max(1, Number(_data.page || 1));
+    const page = _data.page === undefined ? 1 : reqInt(_data.page, 1, 10000, '頁碼');
     const limit = 50;
     const offset = (page - 1) * limit;
-    const transactions = await qAll(ctx.db, 'SELECT * FROM transactions WHERE class_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', [ctx.classId, ctx.user.id, limit, offset]);
-    const activeOrders = await qAll(ctx.db, 'SELECT * FROM orders WHERE class_id = ? AND user_id = ? AND is_deleted = 0 ORDER BY created_at DESC LIMIT 30', [ctx.classId, ctx.user.id]);
-    const freshUser = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ?', [ctx.user.id]);
-    const sessionIds = [...new Set(activeOrders.map((o) => o.session_id))];
-    const sessions = sessionIds.length ? await qAll(ctx.db, `SELECT * FROM sessions WHERE id IN (${sessionIds.map(() => '?').join(',')})`, sessionIds) : [];
-    const sessionById = new Map(sessions.map((s) => [s.id, s]));
-    const stores = await qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ?', [ctx.classId]);
-    const storeById = new Map(stores.map((s) => [s.id, s]));
-    const cashUnpaidCents = activeOrders.reduce((s, o) => s + outstandingCents(o), 0);
+    const [transactions, activeOrders, freshUser, unpaidAgg] = await Promise.all([
+      qAll(ctx.db, 'SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', [ctx.user.id, limit, offset]),
+      qAll(ctx.db, `SELECT o.*, s.order_date, st.name AS store_name FROM orders o
+        LEFT JOIN sessions s ON s.id = o.session_id LEFT JOIN stores st ON st.id = s.store_id
+        WHERE o.class_id = ? AND o.user_id = ? AND o.is_deleted = 0 ORDER BY o.created_at DESC LIMIT 30`, [ctx.classId, ctx.user.id]),
+      qOne(ctx.db, 'SELECT * FROM users WHERE id = ?', [ctx.user.id]),
+      qOne(ctx.db, `SELECT COALESCE(SUM(MAX(0, total_cents - prior_paid_cents)), 0) AS debt FROM orders
+        WHERE class_id = ? AND user_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, [ctx.classId, ctx.user.id]),
+    ]);
+    const cashUnpaidCents = Number(unpaidAgg?.debt || 0);
     const KIND_LABEL = { TopUp: '儲值', Wallet: '訂餐扣款', Cash: '現金', Refund: '退款', Manual: '手動調整', Treat: '請客折抵' };
     return {
       user: publicUser(freshUser), cashUnpaid: money(cashUnpaidCents), page, hasMore: transactions.length === limit,
       transactions: transactions.map((t) => ({ type: KIND_LABEL[t.kind] || t.kind, amount: money(t.amount_cents), amountCents: Number(t.amount_cents), note: t.note || '', timestamp: t.created_at })),
       orders: activeOrders.map((o) => {
-        const s = sessionById.get(o.session_id);
-        const st = s ? storeById.get(s.store_id) : null;
         const items = orderItems(o);
-        return { orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || '', storeName: st?.name || '未指定店家', itemName: items.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、') || '（無餐點）', totalPrice: money(o.total_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
+        return { orderId: o.id, sessionId: o.session_id, orderDate: o.order_date || '', storeName: o.store_name || '未指定店家', itemName: items.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、') || '（無餐點）', totalPrice: money(o.total_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
       }),
     };
   },
   async adminTopUp(data, ctx) {
-    const amountCents = Math.round(Number(data.amount) * 100);
-    if (!Number.isFinite(amountCents) || amountCents <= 0 || amountCents > 10000000) throw appError('INVALID_INPUT', '請輸入正確的儲值金額。');
+    const amountCents = reqMoney(data.amount, { name: '儲值金額' });
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
-    const result = await topUp(ctx.db, { classId: ctx.classId, userId: target.id, amountCents });
+    const result = await withConflictRetry(() => topUp(ctx.db, { classId: ctx.classId, userId: target.id, amountCents }));
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminTopUp', 'user', target.id, { amountCents });
     return { ok: true, walletBalance: money(result.walletBalanceCents), appliedToDebt: money(result.appliedToDebtCents), remainingDebt: money(result.remainingDebtCents), message: '儲值完成。' };
   },
   async adminSettleCash(data, ctx) {
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
-    const orderIds = (data.orderIds || []).map((x) => String(x)).filter(Boolean);
+    if (!Array.isArray(data.orderIds)) throw appError('INVALID_INPUT', '訂單清單格式不正確。');
+    const orderIds = [...new Set(data.orderIds.map((x) => reqId(x, '訂單 id')))].slice(0, 200);
     if (!orderIds.length) throw appError('INVALID_INPUT', '沒有可結清的訂單。');
-    const rows = await qAll(ctx.db, `SELECT id FROM orders WHERE id IN (${orderIds.map(() => '?').join(',')}) AND user_id = ? AND class_id = ? AND is_deleted = 0`, [...orderIds, target.id, ctx.classId]);
-    if (!rows.length) throw appError('INVALID_INPUT', '沒有可結清的訂單。');
-    const result = await settleCash(ctx.db, { classId: ctx.classId, userId: target.id, orderIds: rows.map((r) => r.id) });
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleCash', 'user', target.id, { settledCents: result.settledCents });
-    return { ok: true, settled: money(result.settledCents), walletUsed: money(result.walletUsedCents) };
+    const validIds = [];
+    for (let i = 0; i < orderIds.length; i += 90) {
+      const chunk = orderIds.slice(i, i + 90);
+      const rows = await qAll(ctx.db, `SELECT id FROM orders WHERE id IN (${chunk.map(() => '?').join(',')}) AND user_id = ? AND class_id = ? AND is_deleted = 0`, [...chunk, target.id, ctx.classId]);
+      validIds.push(...rows.map((r) => r.id));
+    }
+    if (!validIds.length) throw appError('INVALID_INPUT', '沒有可結清的訂單。');
+    let settledCents = 0, walletUsedCents = 0;
+    for (let i = 0; i < validIds.length; i += 25) {
+      const r = await withConflictRetry(() => settleCash(ctx.db, { classId: ctx.classId, userId: target.id, orderIds: validIds.slice(i, i + 25) }));
+      settledCents += r.settledCents; walletUsedCents += r.walletUsedCents;
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleCash', 'user', target.id, { settledCents });
+    return { ok: true, settled: money(settledCents), walletUsed: money(walletUsedCents) };
   },
   async adminSettleWeek(data, ctx) {
     const weekLabel = reqStr(data.weekLabel, 12);
     if (!/^\d{4}-W\d{1,2}$/.test(weekLabel)) throw appError('INVALID_INPUT', '週別格式不正確。');
     const sessions = await qAll(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND week_label = ? AND is_deleted = 0', [ctx.classId, weekLabel]);
     if (!sessions.length) throw appError('NOT_FOUND', '該週沒有場次。');
-    const sids = sessions.map((s) => s.id);
-    const unpaid = await qAll(ctx.db, `SELECT * FROM orders WHERE session_id IN (${sids.map(() => '?').join(',')}) AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, sids);
+    const unpaid = await qAll(ctx.db, `SELECT o.id, o.user_id FROM orders o JOIN sessions s ON s.id = o.session_id
+      WHERE s.class_id = ? AND s.week_label = ? AND s.is_deleted = 0 AND o.is_deleted = 0
+      AND o.payment_status IN ('UnpaidCash','PartiallyPaid')`, [ctx.classId, weekLabel]);
     if (!unpaid.length) throw appError('NOT_FOUND', '該週沒有待結算的訂單。');
     const byUser = new Map();
     for (const o of unpaid) { if (!byUser.has(o.user_id)) byUser.set(o.user_id, []); byUser.get(o.user_id).push(o.id); }
     let settledCents = 0;
     for (const [userId, orderIds] of byUser) {
-      const r = await settleCash(ctx.db, { classId: ctx.classId, userId, orderIds });
-      settledCents += r.settledCents;
+      for (let i = 0; i < orderIds.length; i += 25) {
+        const r = await withConflictRetry(() => settleCash(ctx.db, { classId: ctx.classId, userId, orderIds: orderIds.slice(i, i + 25) }));
+        settledCents += r.settledCents;
+      }
     }
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleWeek', 'week', weekLabel, { settledCents });
     return { ok: true, weekLabel, settledOrders: unpaid.length, settledAmount: money(settledCents) };
   },
   async adminManualBalance(data, ctx) {
-    const amountCents = Math.round(Number(data.amount) * 100);
-    if (!Number.isFinite(amountCents) || amountCents === 0 || Math.abs(amountCents) > 10000000) throw appError('INVALID_INPUT', '請輸入正確的調整金額。');
+    const amountCents = reqMoney(data.amount, { allowNegative: true, min: -10000000, name: '調整金額' });
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
     const note = reqStr(data.note, 120) || '餘額手動調整';
     const now = nowMs();
-    const balance = Number(target.wallet_balance_cents || 0) + amountCents;
+    const oldBalance = Number(target.wallet_balance_cents || 0);
+    const balance = oldBalance + amountCents;
     if (balance < 0) throw appError('INVALID_INPUT', '調整後餘額不可為負。');
+    const oldVersion = Number(target.version || 0);
     const res = await ctx.db.batch([
-      stmt(ctx.db, 'UPDATE users SET wallet_balance_cents = ?, updated_at = ? WHERE id = ? AND wallet_balance_cents = ?', [balance, now, target.id, Number(target.wallet_balance_cents || 0)]),
-      stmt(ctx.db, 'INSERT INTO transactions (id, class_id, user_id, order_id, amount_cents, kind, note, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?)', [uuid(), ctx.classId, target.id, amountCents, 'Manual', note, now]),
+      stmt(ctx.db, 'UPDATE users SET wallet_balance_cents = ?, version = version + 1, updated_at = ? WHERE id = ? AND wallet_balance_cents = ? AND version = ?', [balance, now, target.id, oldBalance, oldVersion]),
+      stmt(ctx.db, `INSERT INTO transactions (id, class_id, user_id, order_id, amount_cents, kind, note, created_at)
+        SELECT ?, ?, ?, NULL, ?, 'Manual', ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND version = ?)`,
+        [uuid(), ctx.classId, target.id, amountCents, note, now, target.id, oldVersion + 1]),
     ]);
-    if (!res[0]?.meta?.changes) throw appError('CONFLICT', '資料剛被其他操作修改，請重新再試一次。', 409);
+    if (!res[0]?.meta?.changes || !res[1]?.meta?.changes) throw appError('CONFLICT', '資料剛被其他操作修改，請重新再試一次。', 409);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminManualBalance', 'user', target.id, { amountCents, note });
     return { ok: true, walletBalance: money(balance) };
   },
@@ -383,8 +406,7 @@ export const coreActions = {
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
     const order = await qOne(ctx.db, 'SELECT * FROM orders WHERE id = ? AND user_id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.orderId), target.id, ctx.classId]);
     if (!order) throw appError('NOT_FOUND', '找不到訂單。');
-    const amountCents = Math.round(Number(data.amount) * 100);
-    if (!Number.isFinite(amountCents) || amountCents <= 0 || amountCents > 10000000) throw appError('INVALID_INPUT', '請輸入正確的繳費金額。');
+    const amountCents = reqMoney(data.amount, { name: '繳費金額' });
     const outstanding = Math.max(0, Number(order.total_cents) - Number(order.prior_paid_cents));
     const applied = Math.min(amountCents, outstanding);
     if (applied <= 0) throw appError('INVALID_INPUT', '此訂單已無欠款。');
@@ -392,10 +414,14 @@ export const coreActions = {
     const cashPaidBefore = Number(order.prior_paid_cents) - Number(order.wallet_paid_cents);
     const status = newPrior >= Number(order.total_cents) ? (cashPaidBefore + (applied - 0) > 0 ? 'PaidCash' : 'PaidWallet') : 'PartiallyPaid';
     const now = nowMs();
-    await ctx.db.batch([
-      stmt(ctx.db, 'UPDATE orders SET prior_paid_cents = ?, payment_status = ?, updated_at = ? WHERE id = ?', [newPrior, status, now, order.id]),
-      stmt(ctx.db, 'INSERT INTO transactions (id, class_id, user_id, order_id, amount_cents, kind, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [uuid(), ctx.classId, target.id, order.id, applied, 'Cash', '部分繳費', now]),
+    const oldVersion = Number(order.version || 0);
+    const res = await ctx.db.batch([
+      stmt(ctx.db, 'UPDATE orders SET prior_paid_cents = ?, payment_status = ?, version = version + 1, updated_at = ? WHERE id = ? AND is_deleted = 0 AND prior_paid_cents = ? AND version = ?', [newPrior, status, now, order.id, Number(order.prior_paid_cents), oldVersion]),
+      stmt(ctx.db, `INSERT INTO transactions (id, class_id, user_id, order_id, amount_cents, kind, note, created_at)
+        SELECT ?, ?, ?, ?, ?, 'Cash', '部分繳費', ? WHERE EXISTS (SELECT 1 FROM orders WHERE id = ? AND version = ?)`,
+        [uuid(), ctx.classId, target.id, order.id, applied, now, order.id, oldVersion + 1]),
     ]);
+    if (!res[0]?.meta?.changes || !res[1]?.meta?.changes) throw appError('CONFLICT', '資料剛被其他操作修改，請重新再試一次。', 409);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminPartialPay', 'order', order.id, { appliedCents: applied });
     return { ok: true, applied: money(applied), outstanding: money(Math.max(0, Number(order.total_cents) - newPrior)) };
   },
@@ -414,6 +440,10 @@ export const coreActions = {
       if (!mine) throw appError('NOT_FOUND', '你今天沒有此場次的訂單。');
     }
     const intent = data.type === 'pay' ? 'pay' : 'pickup';
+    // 產生上限＋作廢本人舊 Pending（避免多筆同時有效、PIN 撞號）
+    const recent = await qOne(ctx.db, 'SELECT COUNT(*) AS c FROM verification_records WHERE user_id = ? AND created_at >= ?', [ctx.user.id, nowMs() - 60000]);
+    if (Number(recent?.c || 0) >= 10) throw appError('LOCKED', '核銷碼產生太頻繁，請稍後再試。', 429);
+    await qRun(ctx.db, "UPDATE verification_records SET status = 'Expired' WHERE user_id = ? AND status = 'Pending'", [ctx.user.id]);
     const pin = randomDigits(4);
     const code = randomHex(32);
     const exp = nowMs() + VERIFY_MINUTES * 60 * 1000;
@@ -462,13 +492,15 @@ export const coreActions = {
     return { ...context, intent: 'all' };
   },
   async adminConfirmPickup(data, ctx) {
-    const orderIds = (data.orderIds || []).map((x) => String(x)).filter(Boolean);
+    if (!Array.isArray(data.orderIds)) throw appError('INVALID_INPUT', '訂單清單格式不正確。');
+    const orderIds = [...new Set(data.orderIds.map((x) => reqId(x, '訂單 id')))].slice(0, 200);
     if (!orderIds.length) throw appError('INVALID_INPUT', '沒有可取餐的訂單。');
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
     let updated = 0;
-    for (const oid of orderIds) {
-      const r = await qRun(ctx.db, "UPDATE orders SET pickup_status = 'PickedUp', updated_at = ? WHERE id = ? AND user_id = ? AND pickup_status != 'PickedUp' AND is_deleted = 0", [nowMs(), oid, target.id]);
+    for (let i = 0; i < orderIds.length; i += 90) {
+      const chunk = orderIds.slice(i, i + 90);
+      const r = await qRun(ctx.db, `UPDATE orders SET pickup_status = 'PickedUp', updated_at = ? WHERE id IN (${chunk.map(() => '?').join(',')}) AND user_id = ? AND pickup_status != 'PickedUp' AND is_deleted = 0`, [nowMs(), ...chunk, target.id]);
       updated += r.meta?.changes || 0;
     }
     if (updated) await audit(ctx.db, ctx.classId, ctx.user.id, 'adminConfirmPickup', 'user', target.id, { updated });
@@ -494,12 +526,15 @@ export const coreActions = {
     const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ?', [reqId(data.storeId), ctx.classId]);
     if (!store) throw appError('NOT_FOUND', '店家不存在。');
     if (!store.is_active) throw appError('CLOSED', '此店家已停用。');
-    // 3 票上限以一次條件式寫入保證：先計數再寫入仍有競態，改以交易內重查；
-    // D1 單一寫入者序列化 + UNIQUE 約束防重複，計數在 batch 內以子查詢檢查
-    const myCount = await qOne(ctx.db, 'SELECT COUNT(*) AS c FROM votes WHERE class_id = ? AND user_id = ? AND week_label = ?', [ctx.classId, ctx.user.id, weekLabel]);
-    if (Number(myCount?.c || 0) >= limit) throw appError('LIMIT', `每週只能投 ${limit} 票。`);
-    const res = await qRun(ctx.db, 'INSERT OR IGNORE INTO votes (id, class_id, user_id, store_id, week_label, created_at) VALUES (?, ?, ?, ?, ?, ?)', [uuid(), ctx.classId, ctx.user.id, store.id, weekLabel, nowMs()]);
-    if (!res.meta?.changes) throw appError('DUPLICATE', '你已投過這家店。');
+    // 票數上限以單句條件式寫入保證（先計數後寫入有競態，併發可超額）
+    const res = await qRun(ctx.db, `INSERT OR IGNORE INTO votes (id, class_id, user_id, store_id, week_label, created_at)
+      SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM votes WHERE class_id = ? AND user_id = ? AND week_label = ?) < ?`,
+      [uuid(), ctx.classId, ctx.user.id, store.id, weekLabel, nowMs(), ctx.classId, ctx.user.id, weekLabel, limit]);
+    if (!res.meta?.changes) {
+      const dup = await qOne(ctx.db, 'SELECT id FROM votes WHERE class_id = ? AND user_id = ? AND week_label = ? AND store_id = ?', [ctx.classId, ctx.user.id, weekLabel, store.id]);
+      if (dup) throw appError('DUPLICATE', '你已投過這家店。');
+      throw appError('LIMIT', `每週只能投 ${limit} 票。`);
+    }
     return coreActions.getVotes(null, ctx).then((v) => ({ ok: true, myVotes: v.myVotes, tally: v.tally, remaining: Math.max(0, v.votesPerWeek - v.myVotes.length) }));
   },
   async removeVote(data, ctx) {
@@ -512,7 +547,7 @@ export const coreActions = {
   // ---- 菜單（管理）----
   async adminCatalog(_data, ctx) {
     const stores = await qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ? ORDER BY sort_order ASC', [ctx.classId]);
-    const items = stores.length ? await qAll(ctx.db, `SELECT * FROM menu_items WHERE class_id = ? AND store_id IN (${stores.map(() => '?').join(',')}) ORDER BY sort_order ASC, id ASC`, [ctx.classId, ...stores.map((s) => s.id)]) : [];
+    const items = await qAll(ctx.db, "SELECT * FROM menu_items WHERE class_id = ? AND menu_date = '1970-01-01' AND is_deleted = 0 ORDER BY sort_order ASC, id ASC", [ctx.classId]);
     return {
       stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active), isDeleted: Boolean(s.is_deleted), sortOrder: Number(s.sort_order || 0) })),
       items: items.map((m) => ({ itemId: m.id, storeId: m.store_id, name: m.name, dish: m.dish || '', price: money(m.price_cents), priceCents: Number(m.price_cents || 0), menuDate: m.menu_date, isActive: Boolean(m.is_active), isDeleted: Boolean(m.is_deleted), vegetarian: Boolean(m.is_vegetarian), sortOrder: Number(m.sort_order || 0), options: JSON.parse(m.options_json || '[]') })),
@@ -522,9 +557,17 @@ export const coreActions = {
     const name = reqStr(data.name, 60);
     if (!name) throw appError('INVALID_INPUT', '請填寫店家名稱。');
     if (data.storeId) {
-      await qRun(ctx.db, 'UPDATE stores SET name = ?, updated_at = ? WHERE id = ? AND class_id = ?', [name, nowMs(), reqId(data.storeId), ctx.classId]);
+      const res = await qRun(ctx.db, 'UPDATE stores SET name = ?, updated_at = ? WHERE id = ? AND class_id = ?', [name, nowMs(), reqId(data.storeId), ctx.classId]);
+      if (!res.meta?.changes) throw appError('NOT_FOUND', '找不到店家。');
       await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveStore', 'store', data.storeId, { name });
       return { ok: true, storeId: data.storeId };
+    }
+    const dup = await qOne(ctx.db, 'SELECT * FROM stores WHERE class_id = ? AND name = ?', [ctx.classId, name]);
+    if (dup && !dup.is_deleted) throw appError('DUPLICATE', '已有同名店家。', 409);
+    if (dup) { // 已刪除的同名店家：復活重用，避免撞 UNIQUE
+      await qRun(ctx.db, 'UPDATE stores SET is_deleted = 0, is_active = 1, updated_at = ? WHERE id = ?', [nowMs(), dup.id]);
+      await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveStore', 'store', dup.id, { name, revived: true });
+      return { ok: true, storeId: dup.id };
     }
     const id = uuid();
     await qRun(ctx.db, 'INSERT INTO stores (id, class_id, name, sort_order, is_active, is_deleted, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 0, ?, ?)', [id, ctx.classId, name, reqInt(data.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]);
@@ -542,37 +585,46 @@ export const coreActions = {
     const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
     if (!store) throw appError('NOT_FOUND', '找不到店家。');
     const name = reqStr(data.name, 80);
-    const priceCents = Math.round(Number(data.price) * 100);
-    if (!name || !Number.isFinite(priceCents) || priceCents < 0 || priceCents > 10000000) throw appError('INVALID_INPUT', '品項名稱或價格不正確。');
-    const options = Array.isArray(data.options) ? data.options.slice(0, 30).map((o) => ({ name: reqStr(o.name, 40), priceCents: Math.round(Number(o.price ?? o.priceCents ?? 0) * (o.priceCents !== undefined ? 1 : 100)), required: Boolean(o.required), group: reqStr(o.group || '', 40) })) : [];
+    if (!name) throw appError('INVALID_INPUT', '品項名稱不可空白。');
+    const priceCents = reqMoney(data.price, { allowZero: true, name: '品項價格' });
+    const options = normalizeOptions(data.options);
     const menuDate = isValidDateStr(data.menuDate) ? data.menuDate : '1970-01-01';
     if (data.itemId) {
-      await qRun(ctx.db, 'UPDATE menu_items SET name = ?, dish = ?, price_cents = ?, options_json = ?, menu_date = ?, is_vegetarian = ?, updated_at = ? WHERE id = ? AND class_id = ?', [name, reqStr(data.dish || '', 80), priceCents, JSON.stringify(options), menuDate, data.vegetarian ? 1 : 0, nowMs(), reqId(data.itemId), ctx.classId]);
+      const res = await qRun(ctx.db, 'UPDATE menu_items SET name = ?, dish = ?, price_cents = ?, options_json = ?, menu_date = ?, is_vegetarian = ?, updated_at = ? WHERE id = ? AND class_id = ?', [name, reqStr(data.dish || '', 80), priceCents, JSON.stringify(options), menuDate, reqBool(data.vegetarian, false, '素食標記') ? 1 : 0, nowMs(), reqId(data.itemId), ctx.classId]);
+      if (!res.meta?.changes) throw appError('NOT_FOUND', '找不到品項。');
       return { ok: true, itemId: data.itemId };
     }
     const id = uuid();
-    await qRun(ctx.db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)', [id, ctx.classId, store.id, name, reqStr(data.dish || '', 80), priceCents, JSON.stringify(options), menuDate, data.vegetarian ? 1 : 0, reqInt(data.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]);
+    await qRun(ctx.db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)', [id, ctx.classId, store.id, name, reqStr(data.dish || '', 80), priceCents, JSON.stringify(options), menuDate, reqBool(data.vegetarian, false, '素食標記') ? 1 : 0, reqInt(data.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]);
     return { ok: true, itemId: id };
   },
   async adminDeleteMenuItem(data, ctx) {
-    await qRun(ctx.db, 'UPDATE menu_items SET is_deleted = 1, is_active = 0, updated_at = ? WHERE id = ? AND class_id = ?', [nowMs(), reqId(data.itemId), ctx.classId]);
+    const res = await qRun(ctx.db, 'UPDATE menu_items SET is_deleted = 1, is_active = 0, updated_at = ? WHERE id = ? AND class_id = ?', [nowMs(), reqId(data.itemId), ctx.classId]);
+    if (!res.meta?.changes) throw appError('NOT_FOUND', '找不到品項。');
     return { ok: true };
   },
   async adminSetItemActive(data, ctx) {
-    await qRun(ctx.db, 'UPDATE menu_items SET is_active = ?, updated_at = ? WHERE id = ? AND class_id = ?', [data.isActive ? 1 : 0, nowMs(), reqId(data.itemId), ctx.classId]);
+    const res = await qRun(ctx.db, 'UPDATE menu_items SET is_active = ?, updated_at = ? WHERE id = ? AND class_id = ?', [reqBool(data.isActive, true, '啟用狀態') ? 1 : 0, nowMs(), reqId(data.itemId), ctx.classId]);
+    if (!res.meta?.changes) throw appError('NOT_FOUND', '找不到品項。');
     return { ok: true };
   },
   async adminBatchSaveMenuItems(data, ctx) {
     const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
     if (!store) throw appError('NOT_FOUND', '找不到店家。');
-    const items = Array.isArray(data.items) ? data.items.slice(0, 500) : [];
+    if (!Array.isArray(data.items)) throw appError('INVALID_INPUT', '品項清單格式不正確。');
+    const items = data.items.slice(0, 500);
     const stmts = [];
     for (const it of items) {
-      const name = String(it.name || '').trim();
-      const priceCents = Math.round(Number(it.price) * 100);
-      if (!name || !Number.isFinite(priceCents) || priceCents < 0) continue;
+      if (!it || typeof it !== 'object' || Array.isArray(it)) throw appError('INVALID_INPUT', '品項清單格式不正確。');
+      let name, priceCents, options;
+      try {
+        name = reqStr(it.name, 80);
+        priceCents = reqMoney(it.price, { allowZero: true, name: '品項價格' });
+        options = normalizeOptions(it.options);
+      } catch { continue; }
+      if (!name) continue;
       stmts.push(stmt(ctx.db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)',
-        [uuid(), ctx.classId, store.id, name, String(it.dish || ''), priceCents, JSON.stringify(Array.isArray(it.options) ? it.options : []), isValidDateStr(it.menuDate) ? it.menuDate : '1970-01-01', it.vegetarian ? 1 : 0, Number(it.sortOrder || 0), nowMs(), nowMs()]));
+        [uuid(), ctx.classId, store.id, name, reqStr(it.dish || '', 80), priceCents, JSON.stringify(options), isValidDateStr(it.menuDate) ? it.menuDate : '1970-01-01', it.vegetarian === true ? 1 : 0, reqInt(it.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]));
     }
     if (stmts.length) await ctx.db.batch(stmts);
     return { ok: true, saved: stmts.length };
@@ -580,8 +632,7 @@ export const coreActions = {
   async adminBatchAdjustPrice(data, ctx) {
     const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
     if (!store) throw appError('NOT_FOUND', '找不到店家。');
-    const deltaCents = Math.round(Number(data.delta) * 100);
-    if (!Number.isFinite(deltaCents) || deltaCents === 0 || Math.abs(deltaCents) > 100000) throw appError('INVALID_INPUT', '調價金額不正確。');
+    const deltaCents = reqMoney(data.delta, { allowNegative: true, min: -100000, max: 100000, name: '調價金額' });
     const res = await qRun(ctx.db, 'UPDATE menu_items SET price_cents = MAX(0, price_cents + ?), updated_at = ? WHERE store_id = ? AND class_id = ? AND is_deleted = 0', [deltaCents, nowMs(), store.id, ctx.classId]);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminBatchAdjustPrice', 'store', store.id, { deltaCents });
     return { ok: true, updated: res.meta?.changes || 0 };
@@ -589,43 +640,41 @@ export const coreActions = {
 };
 
 async function recordPinFail(db, lockKey) {
-  const rec = await qOne(db, 'SELECT * FROM login_attempts WHERE key = ?', [lockKey]);
-  const attempts = (rec?.attempts || 0) + 1;
-  const lockedUntil = attempts >= 5 ? nowMs() + 15 * 60 * 1000 : 0;
-  await qRun(db, `INSERT INTO login_attempts (key, attempts, locked_until, updated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET attempts = excluded.attempts, locked_until = excluded.locked_until, updated_at = excluded.updated_at`,
-    [lockKey, attempts, lockedUntil, nowMs()]);
+  const now = nowMs();
+  const row = await qOne(db, `INSERT INTO login_attempts (key, attempts, locked_until, updated_at) VALUES (?, 1, 0, ?)
+    ON CONFLICT(key) DO UPDATE SET attempts = attempts + 1, updated_at = excluded.updated_at RETURNING attempts`, [lockKey, now]);
+  if (Number(row?.attempts || 1) >= 5) await qRun(db, 'UPDATE login_attempts SET locked_until = ? WHERE key = ?', [now + 15 * 60 * 1000, lockKey]);
 }
 
 export async function resolveContext(db, classId, userId) {
   const student = await qOne(db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [userId, classId]);
   if (!student) throw appError('NOT_FOUND', '找不到學生帳號。');
-  const allOrders = await qAll(db, 'SELECT * FROM orders WHERE class_id = ? AND user_id = ? AND is_deleted = 0 ORDER BY created_at DESC', [classId, userId]);
-  const sessionIds = [...new Set(allOrders.map((o) => o.session_id))];
-  const sessions = sessionIds.length ? await qAll(db, `SELECT * FROM sessions WHERE id IN (${sessionIds.map(() => '?').join(',')})`, sessionIds) : [];
-  const sessionById = new Map(sessions.map((s) => [s.id, s]));
-  const stores = await qAll(db, 'SELECT * FROM stores WHERE class_id = ?', [classId]);
-  const storeById = new Map(stores.map((s) => [s.id, s]));
   const today = taipeiDateString();
+  // 只查今日＋未結清訂單（原撈全部歷史訂單再 IN 全部場次 id，>100 筆撞 D1 參數上限必爆）
+  const [rows, debtAgg] = await Promise.all([
+    qAll(db, `SELECT o.*, s.order_date, st.name AS store_name FROM orders o
+      JOIN sessions s ON s.id = o.session_id LEFT JOIN stores st ON st.id = s.store_id
+      WHERE o.class_id = ? AND o.user_id = ? AND o.is_deleted = 0
+      AND (s.order_date = ? OR o.payment_status IN ('UnpaidCash','PartiallyPaid'))
+      ORDER BY o.created_at DESC LIMIT 200`, [classId, userId, today]),
+    qOne(db, `SELECT COALESCE(SUM(MAX(0, total_cents - prior_paid_cents)), 0) AS debt FROM orders
+      WHERE class_id = ? AND user_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, [classId, userId]),
+  ]);
   const todayOrders = [], unpaidOrders = [];
-  let totalDebtCents = 0;
-  for (const o of allOrders) {
-    const s = sessionById.get(o.session_id);
-    const st = s ? storeById.get(s.store_id) : null;
+  for (const o of rows) {
     const outstanding = outstandingCents(o);
-    totalDebtCents += outstanding;
     const items = orderItems(o);
     const row = {
-      orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || '', storeName: st?.name || '未指定店家',
+      orderId: o.id, sessionId: o.session_id, orderDate: o.order_date || '', storeName: o.store_name || '未指定店家',
       itemName: items.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、') || '（無餐點）',
       lines: items.map((i) => ({ name: i.itemName || '', quantity: Number(i.quantity), unitPrice: money(i.unitPriceCents ?? Math.round(Number(i.unitPrice || 0) * 100)), options: (i.options || []).map((op) => ({ name: op.name, price: money(op.priceCents ?? Math.round(Number(op.price || 0) * 100)) })) })),
       note: o.note || '', totalPrice: money(o.total_cents), paymentStatus: o.payment_status, pickupStatus: o.pickup_status, outstanding: money(outstanding),
     };
-    if (s?.order_date === today) todayOrders.push(row);
+    if (o.order_date === today) todayOrders.push(row);
     if (outstanding > 0) unpaidOrders.push(row);
   }
   return {
     student: { id: student.id, name: student.student_name, studentNo: student.student_no, seatNo: student.seat_no },
-    walletBalance: money(student.wallet_balance_cents), totalDebt: money(totalDebtCents), todayOrders, unpaidOrders,
+    walletBalance: money(student.wallet_balance_cents), totalDebt: money(Number(debtAgg?.debt || 0)), todayOrders, unpaidOrders,
   };
 }

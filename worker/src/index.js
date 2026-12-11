@@ -47,14 +47,21 @@ export default {
         return jsonResponse({ ok: true, service: 'ordering-master-api', version: '1.0.0', time: new Date().toISOString() }, 200, cors);
       }
       if (req.method !== 'POST' || url.pathname !== '/api/gas') {
-        return jsonResponse({ ok: false, error: '找不到此 API。' }, 404, cors);
+        return jsonResponse({ ok: false, error: '找不到此 API。', code: 'NOT_FOUND' }, 404, cors);
       }
+      const ctype = (req.headers.get('Content-Type') || '').toLowerCase();
+      if (!ctype.includes('application/json')) throw appError('INVALID_INPUT', '請求格式不正確（需 application/json）。');
+      // payload 上限：一般動作 1MB；AI 辨識（base64 圖片/PDF）放寬至 22MB
+      const declaredLen = Number(req.headers.get('Content-Length') || 0);
       let body;
       try { body = await req.json(); } catch { throw appError('INVALID_INPUT', '請求格式不正確。'); }
       const action = body?.action;
-      const data = body?.data || {};
-      const token = body?.token || '';
-      if (!action || typeof action !== 'string' || !HANDLERS[action]) throw appError('NOT_FOUND', '未知的動作。', 404);
+      const AI_ACTIONS = new Set(['aiRecognizeMenu', 'aiRecognizeMonthlyMenu', 'calendarAiRecognize', 'adminRestoreBackup']);
+      const maxBytes = AI_ACTIONS.has(action) ? 22 * 1024 * 1024 : 1024 * 1024;
+      if (declaredLen > maxBytes) throw appError('INVALID_INPUT', '請求資料過大。', 413);
+      const data = (body?.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : {};
+      const token = typeof body?.token === 'string' ? body.token : '';
+      if (!action || typeof action !== 'string' || !Object.hasOwn(HANDLERS, action)) throw appError('NOT_FOUND', '未知的動作。', 404);
       const ip = req.headers.get('CF-Connecting-IP') || req.headers.get('X-Forwarded-For') || 'unknown';
       const context = { db: env.DB, env, token, ip, classId: 'demo' };
       if (!PUBLIC.has(action)) {
@@ -73,7 +80,7 @@ export default {
     } catch (e) {
       if (e instanceof AppError) return jsonResponse({ ok: false, error: e.message, code: e.code }, e.status || 400, cors);
       console.error('worker error', e);
-      return jsonResponse({ ok: false, error: '系統暫時無法完成此操作。' }, 500, cors);
+      return jsonResponse({ ok: false, error: '系統暫時無法完成此操作。', code: 'INTERNAL' }, 500, cors);
     }
   },
 
@@ -95,7 +102,7 @@ async function runCron(env) {
   if (result.pushConfigured) {
     try {
       // 1) 訂餐開始（已開放但未通知）
-      const startSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND start_notice_sent = 0');
+      const startSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND start_notice_sent = 0 AND cutoff_at >= ? ORDER BY cutoff_at ASC LIMIT 50', [now - 24 * 3600 * 1000]);
       for (const s of startSessions) {
         const store = await qOne(db, 'SELECT name FROM stores WHERE id = ?', [s.store_id]);
         await sendPushToClass(db, env, s.class_id, { title: '訂餐開始囉！', body: `「${store?.name || '訂餐'}」${s.order_date} 已開放訂餐。`, url: '/' });
@@ -123,10 +130,11 @@ async function runCron(env) {
         const lastTs = lastRow ? Date.parse(lastRow.value) : 0;
         if (lastTs && now - lastTs < remindHours * 3600 * 1000) continue;
         const threshold = now - 24 * 3600 * 1000;
-        const expired = await qAll(db, 'SELECT id FROM sessions WHERE class_id = ? AND is_deleted = 0 AND cutoff_at < ?', [cls.class_id, threshold]);
-        if (!expired.length) continue;
-        const sids = expired.map((s) => s.id);
-        const unpaid = await qAll(db, `SELECT DISTINCT user_id FROM orders WHERE session_id IN (${sids.map(() => '?').join(',')}) AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, sids);
+        // JOIN 一句查完（原 IN 全部歷史場次 id，>100 場撞 D1 bound parameter 上限必爆）
+        const unpaid = await qAll(db, `SELECT DISTINCT o.user_id FROM orders o JOIN sessions s ON s.id = o.session_id
+          WHERE s.class_id = ? AND s.is_deleted = 0 AND s.cutoff_at < ? AND o.is_deleted = 0
+          AND o.payment_status IN ('UnpaidCash','PartiallyPaid') LIMIT 200`, [cls.class_id, threshold]);
+        if (!unpaid.length) continue;
         for (const u of unpaid) {
           await sendPushToUser(db, env, u.user_id, { title: '午餐費用提醒', body: '你還有超過 24 小時未結清的午餐費用，請記得繳交。', url: '/' });
           result.overdueReminders++;
@@ -173,7 +181,7 @@ async function runCron(env) {
   try {
     const recurring = await qAll(db, 'SELECT * FROM recurring_menu WHERE is_active = 1');
     if (recurring.length) {
-      const holidays = await qAll(db, 'SELECT class_id, holiday_date FROM holidays');
+      const holidays = await qAll(db, 'SELECT class_id, holiday_date FROM holidays WHERE holiday_date >= ?', [taipeiDateString(now)]);
       const holidaySet = new Set(holidays.map((h) => `${h.class_id}:${h.holiday_date}`));
       const today = taipeiDateString(now);
       for (const rec of recurring) {
@@ -183,18 +191,29 @@ async function runCron(env) {
           const d = new Date(today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i);
           const dateStr = d.toISOString().slice(0, 10);
           if (holidaySet.has(`${rec.class_id}:${dateStr}`)) continue;
-          const exists = await qOne(db, 'SELECT id FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0', [rec.class_id, rec.store_id, dateStr]);
-          if (exists) continue;
           const cutoffMs = taipeiLocalToMs(dateStr, cutoffTime);
           if (!cutoffMs) continue;
-          await qRun(db, 'INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?)',
-            [crypto.randomUUID(), rec.class_id, rec.store_id, dateStr, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(dateStr), now, now]);
-          result.materialized++;
+          // 單句 INSERT ... WHERE NOT EXISTS 原子防重複（check-then-insert 有競態）
+          const ins = await qRun(db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0)`,
+            [crypto.randomUUID(), rec.class_id, rec.store_id, dateStr, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(dateStr), now, now, rec.class_id, rec.store_id, dateStr]);
+          result.materialized += ins.meta?.changes || 0;
         }
       }
     }
   } catch (e) {
     console.error('cron materialize error', e);
+  }
+  // 6) 過期資料清理（避免 auth_tokens/核銷/冪等鍵/限流紀錄無界成長）
+  try {
+    await qRun(db, 'DELETE FROM auth_tokens WHERE expires_at < ?', [now]);
+    await qRun(db, "DELETE FROM verification_records WHERE expires_at < ? AND status != 'Pending'", [now - 30 * 24 * 3600 * 1000]);
+    await qRun(db, "UPDATE verification_records SET status = 'Expired' WHERE status = 'Pending' AND expires_at < ?", [now]);
+    await qRun(db, 'DELETE FROM idempotency_keys WHERE created_at < ?', [now - 7 * 24 * 3600 * 1000]);
+    await qRun(db, 'DELETE FROM login_attempts WHERE updated_at < ? AND locked_until < ?', [now - 24 * 3600 * 1000, now]);
+  } catch (e) {
+    console.error('cron cleanup error', e);
   }
   return result;
 }

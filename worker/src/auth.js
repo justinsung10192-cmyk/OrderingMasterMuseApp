@@ -70,12 +70,12 @@ export async function checkLoginLock(db, studentNo, ipHash) {
 }
 export async function recordLoginFail(db, studentNo, ipHash) {
   const key = loginKey(studentNo, ipHash);
-  const rec = await qOne(db, 'SELECT * FROM login_attempts WHERE key = ?', [key]);
-  const attempts = (rec?.attempts || 0) + 1;
-  const lockedUntil = attempts >= MAX_LOGIN_FAILS ? nowMs() + LOCK_MS : 0;
-  await qRun(db, `INSERT INTO login_attempts (key, attempts, locked_until, updated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET attempts = excluded.attempts, locked_until = excluded.locked_until, updated_at = excluded.updated_at`,
-    [key, attempts, lockedUntil, nowMs()]);
+  // 原子遞增：併發失敗不會遺失計數（讀-改-寫可被併發繞過限流）
+  const now = nowMs();
+  const row = await qOne(db, `INSERT INTO login_attempts (key, attempts, locked_until, updated_at) VALUES (?, 1, 0, ?)
+    ON CONFLICT(key) DO UPDATE SET attempts = attempts + 1, updated_at = excluded.updated_at RETURNING attempts`, [key, now]);
+  const attempts = Number(row?.attempts || 1);
+  if (attempts >= MAX_LOGIN_FAILS) await qRun(db, 'UPDATE login_attempts SET locked_until = ? WHERE key = ?', [now + LOCK_MS, key]);
   return attempts;
 }
 export async function clearLoginFails(db, studentNo, ipHash) {

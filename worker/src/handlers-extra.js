@@ -1,6 +1,6 @@
 // 次要模組 handlers：行事曆、請假、推薦、自訂欠費、更新日誌、推播訂閱、AI 辨識、學校菜單爬蟲。
 // 全部為真實實作（接 D1 / 外部 API），未設定金鑰或服務不可用時回傳明確錯誤，絕不假裝成功。
-import { appError, uuid, nowMs, taipeiDateString, reqStr, reqId, isValidDateStr } from './lib.js';
+import { appError, uuid, nowMs, taipeiDateString, reqStr, reqId, reqMoney, reqBool, isValidDateStr } from './lib.js';
 import { qOne, qAll, qRun, getSetting, setSetting, audit } from './db.js';
 import { sendPushToClass, sendPushToUser, pushConfigured } from './push.js';
 
@@ -101,7 +101,7 @@ async function fetchGithubCommits() {
   try {
     const res = await fetch('https://api.github.com/repos/justinsung10192-cmyk/OrderingMasterMuseApp/commits?per_page=20', {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ordering-master' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(2000),
     });
     if (!res.ok) { githubCommitsCache = { at: now, commits: [] }; return []; }    const commits = await res.json();
     const list = (Array.isArray(commits) ? commits : []).map((c) => {
@@ -149,6 +149,9 @@ export const extraActions = {
   async createLeave(data, ctx) {
     const date = reqStr(data.leaveDate, 10);
     if (!isValidDateStr(date)) throw appError('INVALID_INPUT', '日期格式不正確。');
+    if (date < taipeiDateString()) throw appError('INVALID_INPUT', '請假日期不可為過去日期。');
+    const dupLeave = await qOne(ctx.db, "SELECT id FROM leave_requests WHERE class_id = ? AND user_id = ? AND leave_date = ? AND status != 'Rejected'", [ctx.classId, ctx.user.id, date]);
+    if (dupLeave) throw appError('DUPLICATE', '你已申請該日請假。', 409);
     // 請假須於當日 09:00（台北）前申請
     if (date === taipeiDateString()) {
       const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Taipei', hour: '2-digit', hour12: false }).formatToParts(new Date());
@@ -166,7 +169,7 @@ export const extraActions = {
   async adminResolveLeave(data, ctx) {
     const req = await qOne(ctx.db, 'SELECT * FROM leave_requests WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
     if (!req) throw appError('NOT_FOUND', '找不到請假申請。');
-    const approve = data.approve === true;
+    const approve = reqBool(data.approve, false, '核准設定');
     await qRun(ctx.db, 'UPDATE leave_requests SET status = ?, resolved_by = ?, updated_at = ? WHERE id = ?', [approve ? 'Approved' : 'Rejected', ctx.user.id, nowMs(), req.id]);
     if (approve) {
       // 批准後取消該日訂單並退費（若已繳）
@@ -194,7 +197,8 @@ export const extraActions = {
     return { ok: true, id };
   },
   async adminDeleteRecommendation(data, ctx) {
-    await qRun(ctx.db, 'DELETE FROM menu_recommendations WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
+    const res = await qRun(ctx.db, 'DELETE FROM menu_recommendations WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
+    if (!res.meta?.changes) throw appError('NOT_FOUND', '找不到推薦紀錄。');
     return { ok: true };
   },
   async debtList(_data, ctx) {
@@ -214,11 +218,10 @@ export const extraActions = {
       debtor = await qOne(ctx.db, 'SELECT * FROM users WHERE class_id = ? AND (seat_no = ? OR student_no = ?) AND is_disabled = 0', [ctx.classId, seatNo, seatNo.padStart(2, '0')])
         || await qOne(ctx.db, 'SELECT * FROM users WHERE class_id = ? AND (seat_no = ? OR student_no = ?) AND is_disabled = 0', [ctx.classId, seatNo.padStart(2, '0'), seatNo]);
     } else if (data.debtorId) {
-      debtor = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.debtorId), ctx.classId]);
+      debtor = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ? AND is_disabled = 0', [reqId(data.debtorId), ctx.classId]);
     }
     if (!debtor || debtor.id === ctx.user.id) throw appError('INVALID_INPUT', '欠費對象不正確（不能對自己新增欠費）。');
-    const amountCents = Math.round(Number(data.amount) * 100);
-    if (!Number.isFinite(amountCents) || amountCents <= 0 || amountCents > 10000000) throw appError('INVALID_INPUT', '金額不正確（需大於 0、不超過 $100,000）。');
+    const amountCents = reqMoney(data.amount, { name: '欠費金額' });
     const id = uuid();
     await qRun(ctx.db, 'INSERT INTO custom_debts (id, class_id, creditor_id, debtor_id, amount_cents, note, is_settled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)', [id, ctx.classId, ctx.user.id, debtor.id, amountCents, reqStr(data.note, 120), nowMs(), nowMs()]);
     return { ok: true, id };
@@ -242,7 +245,9 @@ export const extraActions = {
   // ---- 行事曆 ----
   async calendarList(data, ctx) {
     const month = reqStr(data.month || taipeiDateString().slice(0, 7), 7);
-    const rows = await qAll(ctx.db, 'SELECT * FROM calendar_events WHERE class_id = ? AND event_date LIKE ? ORDER BY event_date ASC', [ctx.classId, month + '%']);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw appError('INVALID_INPUT', '月份格式不正確。');
+    const nextMonth = month.slice(5, 7) === '12' ? `${Number(month.slice(0, 4)) + 1}-01` : `${month.slice(0, 5)}${String(Number(month.slice(5, 7)) + 1).padStart(2, '0')}`;
+    const rows = await qAll(ctx.db, 'SELECT * FROM calendar_events WHERE class_id = ? AND event_date >= ? AND event_date < ? ORDER BY event_date ASC LIMIT 500', [ctx.classId, month + '-01', nextMonth + '-01']);
     return { events: rows.map((r) => ({ id: r.id, eventDate: r.event_date, title: r.title, description: r.description, category: r.category || '' })) };
   },
   async calendarCreate(data, ctx) {
@@ -259,6 +264,7 @@ export const extraActions = {
   async calendarUpdate(data, ctx) {
     const ev = await qOne(ctx.db, 'SELECT * FROM calendar_events WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
     if (!ev) throw appError('NOT_FOUND', '找不到行事曆事件。');
+    if (ev.created_by !== ctx.user.id && ctx.user.role !== 'Admin' && ctx.user.role !== 'Teacher') throw appError('FORBIDDEN', '只能修改自己建立的行事曆事件。', 403);
     const title = reqStr(data.title, 100);
     const date = reqStr(data.eventDate, 10);
     if (!title || !isValidDateStr(date)) throw appError('INVALID_INPUT', '標題或日期不正確。');
@@ -269,7 +275,10 @@ export const extraActions = {
     return { ok: true };
   },
   async calendarDelete(data, ctx) {
-    await qRun(ctx.db, 'DELETE FROM calendar_events WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
+    const ev = await qOne(ctx.db, 'SELECT * FROM calendar_events WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
+    if (!ev) throw appError('NOT_FOUND', '找不到行事曆事件。');
+    if (ev.created_by !== ctx.user.id && ctx.user.role !== 'Admin' && ctx.user.role !== 'Teacher') throw appError('FORBIDDEN', '只能刪除自己建立的行事曆事件。', 403);
+    await qRun(ctx.db, 'DELETE FROM calendar_events WHERE id = ? AND class_id = ?', [ev.id, ctx.classId]);
     await qRun(ctx.db, 'INSERT INTO calendar_event_logs (id, class_id, event_id, action, actor_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [uuid(), ctx.classId, reqId(data.id), 'delete', ctx.user.id, '', nowMs()]);
     return { ok: true };
   },
@@ -340,9 +349,9 @@ export const extraActions = {
   },
   async aiSaveSettings(data, ctx) {
     const changed = [];
-    if (data.clearGemini) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_key', ''); changed.push('geminiKey:clear'); }
+    if (reqBool(data.clearGemini, false, '清除金鑰')) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_key', ''); changed.push('geminiKey:clear'); }
     else if (data.geminiKey !== undefined && String(data.geminiKey).trim()) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_key', reqStr(data.geminiKey, 512)); changed.push('geminiKey'); }
-    if (data.clearOpenAI) { await setSetting(ctx.db, ctx.classId, 'ai_openai_key', ''); changed.push('openaiKey:clear'); }
+    if (reqBool(data.clearOpenAI, false, '清除金鑰')) { await setSetting(ctx.db, ctx.classId, 'ai_openai_key', ''); changed.push('openaiKey:clear'); }
     else if (data.openaiKey !== undefined && String(data.openaiKey).trim()) { await setSetting(ctx.db, ctx.classId, 'ai_openai_key', reqStr(data.openaiKey, 512)); changed.push('openaiKey'); }
     if (data.model !== undefined) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_model', reqStr(data.model, 60)); changed.push('model'); }
     if (data.openaiModel !== undefined) { await setSetting(ctx.db, ctx.classId, 'ai_openai_model', reqStr(data.openaiModel, 60)); changed.push('openaiModel'); }
