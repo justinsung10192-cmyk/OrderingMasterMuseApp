@@ -7,7 +7,7 @@ compatibility_date = "2026-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "ordering-master-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "68441950-ae40-4fe0-b884-f4ad7378c45d"
 migrations_dir = "migrations"
 
 # Workers Cron Triggers：每小時跑一次提醒（訂餐開始補發、即將截止提醒、欠繳催繳）。
