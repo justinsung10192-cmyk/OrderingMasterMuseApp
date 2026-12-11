@@ -18,3 +18,4 @@ crons = ["0 * * * *"]
 [vars]
 APP_NAME = "OrderingMaster"
 TIMEZONE = "Asia/Taipei"
+ALLOWED_ORIGINS = "https://ordering-master.pages.dev"

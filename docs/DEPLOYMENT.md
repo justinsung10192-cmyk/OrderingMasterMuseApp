@@ -13,6 +13,20 @@
 
 ## 部署時發現並修掉的問題
 
+- **CORS 未設定導致正式網站連不上後端（2026-12-11 14:43 使用者回報「連不上伺服器」）**：
+  前端開機呼叫 `getPublicConfig`，但 Worker 的 `corsHeaders` 只在請求 Origin 列於
+  `env.ALLOWED_ORIGINS` 時才回 `Access-Control-Allow-Origin`，而正式 Worker 從未設定
+  `ALLOWED_ORIGINS`（`wrangler.toml` 的 `[vars]` 只有 APP_NAME／TIMEZONE）。實測證實：
+  帶 `Origin: https://ordering-master.pages.dev` 的 POST 回 200 但無 ACAO 標頭，瀏覽器擋下回應。
+  修復：`wrangler.toml` 的 `[vars]` 加入
+  `ALLOWED_ORIGINS = "https://ordering-master.pages.dev"`（只允許正式前端網域，不用 `*`），
+  重新部署 Worker（新版本 ID `64ff8608-b4d0-4c3f-b92f-3054d408ddff`，version 2）。
+  驗證：POST／OPTIONS 帶該 Origin 皆回 `Access-Control-Allow-Origin: https://ordering-master.pages.dev`，
+  `getPublicConfig` 正常回傳班級設定；惡意來源 `https://evil.example` 仍拿不到 ACAO。
+  Cron `0 * * * *` 不受重新部署影響，部署後確認仍在。相關 commit 見 GitHub 紀錄。
+  （注意：第一次上傳時附帶的 schedules 設定呼叫因 body 格式錯誤回 400，後以正確格式
+  `[{cron: "0 * * * *"}]` 重新確認，排程無變動。）
+
 - **seed 帳號全部停用（2026-12-11 部署驗證時發現）**：`scripts/seed.mjs` 誤把
   `is_disabled` 寫成 1，舊種子應為 false；上線驗證時以正確預設密碼登入回 `DISABLED`。
   已修正 seed.mjs（改為 0）並推上 GitHub（commit `642defe2`），正式 D1 已執行
