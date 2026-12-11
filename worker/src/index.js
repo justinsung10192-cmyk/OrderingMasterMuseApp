@@ -33,7 +33,7 @@ const ADMIN = new Set([
   'adminDeleteDailyMenuItem', 'adminClearDailyMenus', 'adminCancelOrder', 'adminGetOrderContext',
   'adminEditOrder', 'adminExportBackup', 'adminSetDutyExempt', 'adminSetDuty', 'adminClearDuty',
   'adminRestoreBackup', 'adminBroadcast', 'adminGetPushStatus', 'calendarLogs', 'aiGetSettings',
-  'aiSaveSettings', 'adminGetTreatSessions', 'adminListLeave', 'adminResolveLeave',
+  'aiSaveSettings', 'lunchCrawlVendors', 'lunchCrawlMenu', 'adminGetTreatSessions', 'adminListLeave', 'adminResolveLeave',
   'adminDeleteRecommendation', 'adminAddChangelog', 'adminDeleteChangelog',
 ]);
 

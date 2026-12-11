@@ -6,26 +6,80 @@ import { sendPushToClass, sendPushToUser, pushConfigured } from './push.js';
 
 function money(c) { return Math.round(Number(c || 0)) / 100; }
 
-async function callGemini(ctx, classId, base64, mimeType, prompt) {
-  const env = ctx.env;
-  const key = (await getSetting(ctx.db, classId, 'ai_gemini_key', '')) || env.GEMINI_API_KEY || '';
-  if (!key) throw appError('NOT_CONFIGURED', '尚未設定 AI 辨識金鑰。請在「管理 → 設定 → AI 辨識設定」填寫 Gemini 金鑰，或設定環境變數 GEMINI_API_KEY。');
-  const model = (await getSetting(ctx.db, classId, 'ai_gemini_model', '')) || env.GEMINI_MODEL || 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: base64 } }] }], generationConfig: { response_mime_type: 'application/json' } }) });
-  if (!res.ok) throw appError('AI_FAILED', `Gemini 回應錯誤（${res.status}）。請檢查 GEMINI_API_KEY 是否有效。`);
-  const j = await res.json();
-  const text = j?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-  try { return JSON.parse(text); } catch { throw appError('AI_FAILED', 'AI 回傳格式無法解析，請改手動新增。'); }
+// AI 供應商選擇：Gemini 優先、OpenAI 備援；金鑰來源為 DB 設定（管理 → 設定 →
+// AI 辨識設定）或環境變數，任一有金鑰即可用。PDF 僅 Gemini 路徑支援
+// （OpenAI image_url 不接受 PDF），只設定 OpenAI 時 PDF 入口明確報錯。
+const AI_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'application/pdf']);
+const AI_MAX_BASE64 = 20_000_000; // 約 15 MB 原始檔案
+function parseAiJson(text) {
+  const t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  try { return JSON.parse(t); } catch { /* 退回擷取第一個 { 到最後一個 } */ }
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch { /* 落到下方錯誤 */ } }
+  throw appError('AI_FAILED', 'AI 回傳格式無法解析，請改手動新增。');
 }
-async function callOpenAI(ctx, classId, base64, mimeType, prompt) {
+function aiHttpError(provider, status) {
+  const hint = status === 400 ? '檔案格式或大小不被接受，請換一張較小的圖片／PDF。'
+    : (status === 401 || status === 403) ? '金鑰無效或無權限，請檢查 AI 辨識設定中的金鑰。'
+    : status === 404 ? '模型不存在，請檢查 AI 辨識設定中的模型名稱。'
+    : status === 429 ? '配額已用盡或請求過於頻繁，請稍後再試。'
+    : '服務暫時無法使用，請稍後再試。';
+  return appError('AI_FAILED', `${provider} 回應錯誤（${status}）。${hint}`);
+}
+async function aiKeys(ctx, classId) {
   const env = ctx.env;
-  const key = (await getSetting(ctx.db, classId, 'ai_openai_key', '')) || env.OPENAI_API_KEY || '';
-  if (!key) throw appError('NOT_CONFIGURED', '尚未設定 AI 辨識金鑰。');
-  const res = await fetch('https://api.openai.com/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify({ model: 'gpt-4o-mini', messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } }] }], response_format: { type: 'json_object' } }) });
-  if (!res.ok) throw appError('AI_FAILED', `OpenAI 回應錯誤（${res.status}）。`);
+  return {
+    gemini: (await getSetting(ctx.db, classId, 'ai_gemini_key', '')) || env.GEMINI_API_KEY || '',
+    openai: (await getSetting(ctx.db, classId, 'ai_openai_key', '')) || env.OPENAI_API_KEY || '',
+    model: (await getSetting(ctx.db, ctx.classId, 'ai_gemini_model', '')) || env.GEMINI_MODEL || 'gemini-2.5-flash',
+    openaiModel: (await getSetting(ctx.db, ctx.classId, 'ai_openai_model', '')) || env.OPENAI_MODEL || 'gpt-4o-mini',
+    provider: (await getSetting(ctx.db, ctx.classId, 'ai_provider', '')) || 'auto',
+  };
+}
+async function callGeminiWith(key, model, base64, mimeType, prompt) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, signal: AbortSignal.timeout(60000), body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: mimeType, data: base64 } }] }], generationConfig: { response_mime_type: 'application/json' } }) });
+  } catch { throw appError('AI_FAILED', '連線 Gemini 逾時或失敗，請稍後再試。'); }
+  if (!res.ok) throw aiHttpError('Gemini', res.status);
   const j = await res.json();
-  try { return JSON.parse(j?.choices?.[0]?.message?.content || ''); } catch { throw appError('AI_FAILED', 'AI 回傳格式無法解析，請改手動新增。'); }
+  return parseAiJson(j?.candidates?.[0]?.content?.parts?.map((x) => x.text || '').join('') || '');
+}
+async function callOpenAIWith(key, model, base64, mimeType, prompt) {
+  let res;
+  try {
+    res = await fetch('https://api.openai.com/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(60000), body: JSON.stringify({ model: model || 'gpt-4o-mini', messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}` } }] }], response_format: { type: 'json_object' } }) });
+  } catch { throw appError('AI_FAILED', '連線 OpenAI 逾時或失敗，請稍後再試。'); }
+  if (!res.ok) throw aiHttpError('OpenAI', res.status);
+  const j = await res.json();
+  return parseAiJson(j?.choices?.[0]?.message?.content || '');
+}
+async function callAI(ctx, classId, base64, mimeType, prompt) {
+  const mime = String(mimeType || 'image/jpeg').toLowerCase();
+  if (!AI_MIME.has(mime)) throw appError('INVALID_INPUT', '檔案格式不支援，請上傳 JPG／PNG／WebP 圖片或 PDF。');
+  if (base64.length > AI_MAX_BASE64) throw appError('INVALID_INPUT', '檔案太大（上限約 15 MB），請縮小後再上傳。');
+  const { gemini, openai, model, openaiModel, provider } = await aiKeys(ctx, classId);
+  const isPdf = mime === 'application/pdf';
+  const geminiRun = gemini ? () => callGeminiWith(gemini, model, base64, mime, prompt) : null;
+  const openaiRun = openai && !isPdf ? () => callOpenAIWith(openai, openaiModel, base64, mime, prompt) : null;
+  const providers = (provider === 'openai' ? [openaiRun, geminiRun] : provider === 'gemini' ? [geminiRun] : [geminiRun, openaiRun]).filter(Boolean);
+  if (!providers.length) {
+    throw appError('NOT_CONFIGURED', isPdf && openai
+      ? 'PDF 辨識需要 Gemini 金鑰（OpenAI 路徑不支援 PDF）。請在「管理 → 設定 → AI 辨識設定」填寫 Gemini 金鑰。'
+      : '尚未設定 AI 辨識金鑰。請在「管理 → 設定 → AI 辨識設定」填寫 Gemini 或 OpenAI 金鑰。');
+  }
+  let lastErr;
+  for (const run of providers) {
+    try { return await run(); } catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+function bytesToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 const MENU_PROMPT = '辨識這張菜單照片，輸出 JSON：{"items":[{"name":"品項名","price":數字元,"dish":"","options":[{"name":"選項名","price":0,"required":false,"group":""}]}]}。只輸出 JSON，不要其他文字。價格抓不到時填 0。';
 
@@ -226,7 +280,7 @@ export const extraActions = {
   async calendarAiRecognize(data, ctx) {
     const base64 = String(data.imageBase64 || '');
     if (!base64) throw appError('INVALID_INPUT', '請上傳行事曆圖片。');
-    const parsed = await callGemini(ctx, ctx.classId, base64, data.mimeType || 'image/jpeg', '辨識這張行事曆／課表圖片，輸出 JSON：{"events":[{"date":"YYYY-MM-DD","title":"事件標題","description":""}]}。只輸出 JSON。');
+    const parsed = await callAI(ctx, ctx.classId, base64, data.mimeType || 'image/jpeg', '辨識這張行事曆／課表圖片，輸出 JSON：{"events":[{"date":"YYYY-MM-DD","title":"事件標題","description":""}]}。只輸出 JSON。');
     return { events: Array.isArray(parsed?.events) ? parsed.events.filter((e) => isValidDateStr(e.date)).slice(0, 100) : [] };
   },
 
@@ -263,9 +317,7 @@ export const extraActions = {
   async aiRecognizeMenu(data, ctx) {
     const base64 = String(data.imageBase64 || '');
     if (!base64) throw appError('INVALID_INPUT', '請上傳菜單照片。');
-    let parsed;
-    try { parsed = await callGemini(ctx, ctx.classId, base64, data.mimeType || 'image/jpeg', MENU_PROMPT); }
-    catch (e) { if (e.code === 'NOT_CONFIGURED' && ctx.env.OPENAI_API_KEY) parsed = await callOpenAI(ctx, ctx.classId, base64, data.mimeType || 'image/jpeg', MENU_PROMPT); else throw e; }
+    const parsed = await callAI(ctx, ctx.classId, base64, data.mimeType || 'image/jpeg', MENU_PROMPT);
     const items = Array.isArray(parsed?.items) ? parsed.items : [];
     return { items: items.slice(0, 200).map((it) => ({ name: String(it.name || '').slice(0, 80), price: Number(it.price) || 0, dish: String(it.dish || ''), options: Array.isArray(it.options) ? it.options.slice(0, 20) : [] })) };
   },
@@ -274,20 +326,28 @@ export const extraActions = {
     const base64 = String(data.pdfBase64 || data.imageBase64 || '');
     if (!base64) throw appError('INVALID_INPUT', '請上傳菜單檔案。');
     const monthLabel = reqStr(data.month, 7);
-    const parsed = await callGemini(ctx, ctx.classId, base64, data.mimeType || 'application/pdf', `辨識這份 ${monthLabel} 月份菜單，輸出 JSON：{"entries":[{"date":"YYYY-MM-DD","items":[{"name":"品項","price":0}]}]}。只輸出 JSON。`);
+    const parsed = await callAI(ctx, ctx.classId, base64, data.mimeType || 'application/pdf', `辨識這份 ${monthLabel} 月份菜單，輸出 JSON：{"entries":[{"date":"YYYY-MM-DD","items":[{"name":"品項","price":0}]}]}。只輸出 JSON。`);
     const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
     return { entries: entries.filter((e) => isValidDateStr(e.date)).slice(0, 100) };
   },
   async aiGetSettings(_data, ctx) {
     const gemini = await getSetting(ctx.db, ctx.classId, 'ai_gemini_key', '');
     const openai = await getSetting(ctx.db, ctx.classId, 'ai_openai_key', '');
-    const model = await getSetting(ctx.db, ctx.classId, 'ai_gemini_model', '');
-    return { geminiConfigured: Boolean(gemini || ctx.env.GEMINI_API_KEY), openaiConfigured: Boolean(openai || ctx.env.OPENAI_API_KEY), model };
+    const model = (await getSetting(ctx.db, ctx.classId, 'ai_gemini_model', '')) || ctx.env.GEMINI_MODEL || '';
+    const openaiModel = (await getSetting(ctx.db, ctx.classId, 'ai_openai_model', '')) || ctx.env.OPENAI_MODEL || '';
+    const provider = (await getSetting(ctx.db, ctx.classId, 'ai_provider', '')) || 'auto';
+    return { geminiConfigured: Boolean(gemini || ctx.env.GEMINI_API_KEY), openaiConfigured: Boolean(openai || ctx.env.OPENAI_API_KEY), model, openaiModel, provider };
   },
   async aiSaveSettings(data, ctx) {
-    if (data.geminiKey !== undefined) await setSetting(ctx.db, ctx.classId, 'ai_gemini_key', reqStr(data.geminiKey, 200));
-    if (data.openaiKey !== undefined) await setSetting(ctx.db, ctx.classId, 'ai_openai_key', reqStr(data.openaiKey, 200));
-    if (data.model !== undefined) await setSetting(ctx.db, ctx.classId, 'ai_gemini_model', reqStr(data.model, 60));
+    const changed = [];
+    if (data.clearGemini) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_key', ''); changed.push('geminiKey:clear'); }
+    else if (data.geminiKey !== undefined && String(data.geminiKey).trim()) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_key', reqStr(data.geminiKey, 512)); changed.push('geminiKey'); }
+    if (data.clearOpenAI) { await setSetting(ctx.db, ctx.classId, 'ai_openai_key', ''); changed.push('openaiKey:clear'); }
+    else if (data.openaiKey !== undefined && String(data.openaiKey).trim()) { await setSetting(ctx.db, ctx.classId, 'ai_openai_key', reqStr(data.openaiKey, 512)); changed.push('openaiKey'); }
+    if (data.model !== undefined) { await setSetting(ctx.db, ctx.classId, 'ai_gemini_model', reqStr(data.model, 60)); changed.push('model'); }
+    if (data.openaiModel !== undefined) { await setSetting(ctx.db, ctx.classId, 'ai_openai_model', reqStr(data.openaiModel, 60)); changed.push('openaiModel'); }
+    if (data.provider !== undefined) { const p = ['auto', 'gemini', 'openai'].includes(data.provider) ? data.provider : 'auto'; await setSetting(ctx.db, ctx.classId, 'ai_provider', p); changed.push('provider'); }
+    if (changed.length) await audit(ctx.db, ctx.classId, ctx.user.id, 'aiSaveSettings', 'settings', ctx.classId, { changed });
     return { ok: true };
   },
 
@@ -305,10 +365,10 @@ export const extraActions = {
     if (!res.ok) throw appError('CRAWL_FAILED', `下載菜單失敗（${res.status}）。`);
     const buf = await res.arrayBuffer();
     if (!buf.byteLength) throw appError('CRAWL_FAILED', '下載的菜單檔案為空。');
-    const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
+    const b64 = bytesToBase64(buf);
     const monthLabel = /^\d{4}-\d{2}$/.test(data.month || '') ? data.month : month;
     if (!monthLabel) throw appError('INVALID_INPUT', '無法判斷菜單月份。');
-    const parsed = await callGemini(ctx, ctx.classId, b64, 'application/pdf', `辨識這份 ${monthLabel} 月份菜單，輸出 JSON：{"entries":[{"date":"YYYY-MM-DD","items":[{"name":"品項","price":0}]}]}。只輸出 JSON。`);
+    const parsed = await callAI(ctx, ctx.classId, b64, 'application/pdf', `辨識這份 ${monthLabel} 月份菜單，輸出 JSON：{"entries":[{"date":"YYYY-MM-DD","items":[{"name":"品項","price":0}]}]}。只輸出 JSON。`);
     const defaultPrice = data.defaultPrice !== undefined ? Number(data.defaultPrice) : 65;
     const entries = (Array.isArray(parsed?.entries) ? parsed.entries : []).map((e) => ({ date: e.date, items: (e.items || []).map((i) => ({ ...i, price: Number(i.price) > 0 ? Number(i.price) : defaultPrice })) }));
     return { vendors, vendor: vendor.vendor, month: monthLabel, entries };

@@ -118,6 +118,7 @@ async function main() {
     ['adminResetAllData', { confirm: 'RESET-ALL' }], ['adminTopUp', { userId: u01.id, amount: 99999 }],
     ['adminResolvePin', { pin: '0000' }], ['adminResolveSeat', { studentNo: '01' }],
     ['aiRecognizeMenu', { imageBase64: 'x' }], ['calendarAiRecognize', { imageBase64: 'x' }],
+    ['lunchCrawlVendors', {}], ['lunchCrawlMenu', { vendor: 'x' }], ['aiSaveSettings', { geminiKey: 'x' }],
     ['adminSaveStore', { name: '駭客店' }], ['adminGetActivityLog', {}],
   ];
   let allForbidden = true;

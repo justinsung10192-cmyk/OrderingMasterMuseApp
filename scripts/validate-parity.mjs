@@ -95,5 +95,46 @@ check('活動日誌含 actorSeatNo / actorName / actionLabel',
   !!first && typeof first.actionLabel === 'string' && 'actorSeatNo' in first && 'actorName' in first,
   JSON.stringify(first));
 
+// --- 2026-12-11 複查修復迴歸（前後端參數對齊）---
+{
+  const cfg = await must('getPublicConfig', {}, '', 'getPublicConfig 讀取');
+  check('getPublicConfig 含 pushConfigured 布林（#83）', typeof cfg.pushConfigured === 'boolean', JSON.stringify(cfg));
+  const seat = await must('adminResolveSeat', { seatNo: '01' }, adminToken, 'adminResolveSeat 以 seatNo 查詢（#49）');
+  check('座號查詢回傳學生', seat.student?.seatNo === '01', JSON.stringify(seat.student));
+  const day = await must('adminGetDaySummary', { date: taipeiToday(0) }, adminToken, 'adminGetDaySummary 讀取（#71）');
+  check('單日彙總含 dutyStudents / unpaidDebtors', Array.isArray(day.dutyStudents) && Array.isArray(day.unpaidDebtors), JSON.stringify(Object.keys(day)));
+  const sched = await must('adminGetWeekSchedule', {}, adminToken, '週排程讀取（#14）');
+  check('週排程回傳 holidayDates 陣列', Array.isArray(sched.holidayDates), JSON.stringify(Object.keys(sched)));
+  const wk = await must('adminSetWeekCutoff', { weekLabel: sched.weekLabel, cutoffTime: '15:00' }, adminToken, '整週改截止以 weekLabel 呼叫（#13）');
+  check('整週改截止回傳 updated 數字', typeof wk.updated === 'number', JSON.stringify(wk));
+  const ai = await must('aiGetSettings', {}, adminToken, 'aiGetSettings 讀取（#36）');
+  check('AI 設定含 provider / openaiModel', typeof ai.provider === 'string' && 'openaiModel' in ai, JSON.stringify(ai));
+  // 請客每人上限：兩名學生各下單，兩人都應拿到折抵（#18）
+  const catalog = await must('adminCatalog', {}, adminToken, '菜單目錄讀取（#25）');
+  check('菜單目錄店家欄位為 storeId', (catalog.stores || []).every((x) => x.storeId), JSON.stringify(catalog.stores?.[0]));
+  const store = (catalog.stores || [])[0];
+  const item = (catalog.items || []).find((m) => m.storeId === store?.storeId && m.menuDate === '1970-01-01');
+  if (store && item) {
+    const sess = await must('adminSaveSession', { storeId: store.storeId, orderDate: taipeiToday(1), cutoffTime: '23:59', isTreat: true, treatCap: 10 }, adminToken, '建立請客場次（每人上限 10）');
+    await must('adminPublishWeek', { weekLabel: sched.weekLabel }, adminToken, '公布場次週');
+    // 場次可能屬下週；直接以該日期週別公布
+    const d1 = new Date(taipeiToday(1) + 'T00:00:00Z'); const dayNum = (d1.getUTCDay() + 6) % 7; d1.setUTCDate(d1.getUTCDate() - dayNum + 3);
+    const firstThu = new Date(Date.UTC(d1.getUTCFullYear(), 0, 4));
+    const wkLabel = `${d1.getUTCFullYear()}-W${1 + Math.round(((d1 - firstThu) / 86400000 - 3 + ((firstThu.getUTCDay() + 6) % 7)) / 7)}`;
+    await must('adminPublishWeek', { weekLabel: wkLabel }, adminToken, '公布請客場次所在週');
+    for (const [no, pw] of [['01', 'Student01pass2'], ['02', 'Student02pass']]) {
+      let l = await gas('login', { studentNo: no, password: pw });
+      if (!l.ok) l = await gas('login', { studentNo: no, password: 'Student01pass' });
+      check(`學生 ${no} 登入（請客測試）`, l.ok === true, JSON.stringify(l).slice(0, 160));
+      if (!l.ok) continue;
+      const placed = await must('placeOrder', { sessionId: sess.sessionId, selections: [{ itemId: item.itemId, quantity: 1, optionIndexes: [] }], note: '' }, l.data.token, `學生 ${no} 請客場次下單`);
+      const ctx = await must('getSession', { sessionId: sess.sessionId }, l.data.token, `學生 ${no} 讀取場次`);
+      check(`學生 ${no} 請客折抵為每人上限 10（treatCovered）`, ctx.existingOrder?.treatCovered === 10, JSON.stringify(ctx.existingOrder));
+      await must('deleteOrder', { orderId: placed.orderId }, l.data.token, `學生 ${no} 以 orderId 取消訂單（#17）`);
+    }
+    await must('adminDeleteSession', { sessionId: sess.sessionId }, adminToken, '刪除請客測試場次');
+  }
+}
+
 console.log(`\n== 補功能驗證結果：${pass} 通過，${fail} 失敗 ==`);
 if (failures.length) { console.log('失敗項目：', failures.join('、')); process.exit(1); }

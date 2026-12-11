@@ -296,12 +296,12 @@ export const adminActions = {
     return { ...summary, unpaidDebtors: [...debtMap.values()].sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo))), dutyStudents };
   },
   async adminGetDaySummary(data, ctx) {
-    const date = isValidDateStr(data.date) ? data.date : taipeiDateString();
-    return loadDaySummary(ctx.db, ctx.classId, date);
+    return adminActions.adminGetDashboard(data, ctx);
   },
   async adminGetActivityLog(data, ctx) {
     const limit = Math.min(100, Math.max(1, Number(data.limit || 50)));
-    const rows = await qAll(ctx.db, 'SELECT * FROM audit_log WHERE class_id = ? ORDER BY created_at DESC LIMIT ?', [ctx.classId, limit]);
+    const offset = Math.max(0, Number(data.offset || 0));
+    const rows = await qAll(ctx.db, 'SELECT * FROM audit_log WHERE class_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?', [ctx.classId, limit, offset]);
     const users = await qAll(ctx.db, 'SELECT id, seat_no, student_name FROM users WHERE class_id = ?', [ctx.classId]);
     const userById = new Map(users.map((u) => [u.id, u]));
     // 中文類型對照（其餘原樣回 action）
@@ -447,15 +447,16 @@ export const adminActions = {
         sessionId: s.id, storeName: storeById.get(s.store_id)?.name || '未命名店家',
         orderDate: s.order_date, cutoffTime: s.cutoff_iso, isOpen: Boolean(s.is_open),
         treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents),
-        treatRemaining: money(Math.max(0, Number(s.treat_cap_cents || 0) - Number(s.treat_used_cents || 0))),
+        treatRemaining: money(s.treat_cap_cents),
         totalFree: money(s.treat_cap_cents),
       })),
     };
   },
   async adminResetAllData(data, ctx) {
     if (data.confirm !== 'RESET-ALL') throw appError('INVALID_INPUT', '請傳入 confirm=RESET-ALL 以確認清除全部資料。');
-    const tables = ['orders', 'transactions', 'verification_records', 'votes', 'sessions', 'holidays', 'menu_items', 'recurring_menu', 'stores', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'push_subscriptions', 'auth_tokens', 'audit_log'];
+    const tables = ['orders', 'transactions', 'verification_records', 'votes', 'sessions', 'holidays', 'menu_items', 'recurring_menu', 'stores', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'auth_tokens', 'audit_log'];
     for (const t of tables) await qRun(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId]);
+    await qRun(ctx.db, 'DELETE FROM push_subscriptions WHERE user_id IN (SELECT id FROM users WHERE class_id = ?)', [ctx.classId]);
     await qRun(ctx.db, 'UPDATE users SET wallet_balance_cents = 0, updated_at = ? WHERE class_id = ?', [nowMs(), ctx.classId]);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminResetAllData', 'class', ctx.classId, {});
     return { ok: true };

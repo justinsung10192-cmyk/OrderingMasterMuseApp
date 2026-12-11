@@ -80,7 +80,6 @@ export async function settleOrder(db, { classId, userId, session, totalCents, wa
   const newPriorPaid = Math.min(totalCents, walletPaidCents + cashPaid);
   const status = statusFor(totalCents, newPriorPaid, cashPaid);
   const newTreatUsed = Math.max(0, Number(session.treat_used_cents || 0) - oldTreat + treatCoveredCents);
-  if (session.is_treat && newTreatUsed > Number(session.treat_cap_cents || 0)) throw appError('INVALID_INPUT', '請客額度不足。');
   const now = nowMs();
   const newOrderId = existing ? existing.id : uuid();
   const orderGuard = 'EXISTS (SELECT 1 FROM orders WHERE id = ? AND wallet_paid_cents = ?)';
