@@ -127,3 +127,7 @@
   為準，重建舊 schema 表並匯回資料（備份後的新寫入需另行對帳），
   同時 Worker 回退至不含 INDEXED BY 的版本。正式資料量小（訂單 0），
   回滾成本低，但備份檔含帳號雜湊，保管比照密鑰。
+- 同步 ID：GitHub commit `466b45aa4d8b928444592ac079a4ccd18771036f`（12 檔；
+  排除備份檔、轉換備份、node_modules、.wrangler、圖示 PNG、任何金鑰）；
+  Pages 自動部署 `8d29ddab`（commit 466b45aa，production，success）；
+  Worker 部署 ID `1ed75d9971f44fa08783680afe302fbe`。
