@@ -33,6 +33,28 @@
   `UPDATE users SET is_disabled=0`（37 筆），重測登入成功、`mustChangePassword=true`。
   本機測試沒抓到是因為 `validate.mjs` 重設測試帳號時會把 `is_disabled` 寫回 0。
 
+## 畫面升級＋功能補齊同步（2026-12-11 15:07，100%）
+
+- GitHub：`8cbdecb433dcd1ac7079175c357ca3c4cbc9a0e6`（35 個檔案：前端 app.js 1006 行、styles.css v2 視覺、migrations/0002、validate-parity.mjs、PARITY_AUDIT.md、TEST_REPORT.md §7）
+- Cloudflare D1：已套用 `migrations/0002_calendar_category.sql`（--remote，`calendar_events` 新增 `category TEXT NOT NULL DEFAULT ''`，已驗證欄位存在；0001 不重複套用）
+- Worker：`ordering-master-api` 新版本 4，ID `fbb293a1-a3a9-4de8-998e-9d5b173976c6`（2026-12-11T07:12:02Z）
+- Pages：GitHub 連動自動部署成功，部署 `473f1f05`（commit `8cbdecb4`，production，2026-12-11T07:08:22Z）
+- Cron `0 * * * *` 重新部署後確認仍在（未變動）
+
+### 同步時發現並修掉的問題
+
+- **Worker 上傳後 vars 遺失、CORS 再次失效**：第一次用 Cloudflare API 上傳時，metadata 的 `vars` 欄位被 API 忽略（設定查詢只剩 D1 綁定），正式站 POST 帶 pages.dev Origin 回 200 但無 ACAO，OPTIONS 亦然——等於重現 14:43 的「連不上伺服器」。已修：改以 `plain_text` 綁定上傳 vars（APP_NAME／TIMEZONE／ALLOWED_ORIGINS），重新部署（版本 4）後驗證：POST 回 `Access-Control-Allow-Origin: https://ordering-master.pages.dev` 且 `getPublicConfig` 正常，`https://evil.example` 仍拿不到 ACAO，`/api/health` 正常。教訓：上傳 Worker 時 vars 必須用 `plain_text` 綁定，不要用 metadata `vars`。
+
+### 線上驗證結果
+
+- `GET /api/health` → `{"ok":true,"service":"ordering-master-api","version":"1.0.0"}`
+- `POST /api/gas getPublicConfig`（Origin pages.dev）→ 班級「三年甲班」、defaultPasswordHint true，ACAO 正確
+- Pages 線上 `styles.css` 為 v2 新視覺（login-hero 漸層、深綠品牌色），`app.js` 為新版（含 `dutyStudents` 等補齊功能）；`/` 回傳登入頁殼層
+
+### 已知限制
+
+- **PWA 圖示 PNG 未上線**：`frontend/icons/icon-192.png`／`icon-512.png` 是二進位檔，GitHub snapshot push 只接受 UTF-8 文字，無法推上 repo；線上 `/icons/*.png` 會 fallback 回 index.html（非致命，網站功能正常，僅 PWA 安裝圖示缺失）。`favicon.svg`（文字檔）已在 repo 內。後續可用 wrangler pages 直接上傳補上，或改由可推文字檔的方式提供圖示。
+
 ## 未設定（需使用者提供或決定）
 
 - VAPID 金鑰：未設定，推播回 `not-configured`（提醒功能因此不會實際發送）
