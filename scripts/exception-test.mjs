@@ -824,6 +824,58 @@ async function main() {
   const catalogAfterReset = expectOk('清除後 adminCatalog', await gas('adminCatalog', {}, adminToken));
   check('清除後 catalog 為空', catalogAfterReset?.stores?.length === 0 && catalogAfterReset?.items?.length === 0);
 
+  // ---------- 5b. DB 約束（migration 0004 FK/CHECK/UNIQUE）----------
+  section('5b DB 約束強制執行');
+  const sqlFails = (name, sql) => {
+    let threw = false;
+    try { execSql(sql, '/tmp/health-exc/exc-constraint.sql'); } catch { threw = true; }
+    check(name, threw, 'SQL 應被約束擋下但成功了');
+  };
+  const sqlOk = (name, sql) => {
+    let ok = true, err = '';
+    try { execSql(sql, '/tmp/health-exc/exc-constraint.sql'); } catch (e) { ok = false; err = String(e.message || e).slice(0, 160); }
+    check(name, ok, err);
+  };
+  sqlFails('FK 孤兒訂單被擋', `INSERT INTO orders (id,class_id,session_id,user_id,created_at,updated_at) VALUES ('exc-orphan','demo','no-session','no-user',0,0);`);
+  sqlFails('FK 不存在班級被擋', `INSERT INTO holidays (id,class_id,holiday_date,created_at) VALUES ('exc-hol','no-class','2026-01-01',0);`);
+  sqlFails('CHECK 錢包負餘額被擋', `UPDATE users SET wallet_balance_cents=-1 WHERE student_no='01';`);
+  sqlFails('CHECK 交易金額 0 被擋', `INSERT INTO transactions (id,class_id,user_id,amount_cents,kind,created_at) VALUES ('exc-tx0','demo',(SELECT id FROM users WHERE student_no='01'),0,'Manual',0);`);
+  sqlFails('CHECK 交易 kind 列舉被擋', `INSERT INTO transactions (id,class_id,user_id,amount_cents,kind,created_at) VALUES ('exc-txk','demo',(SELECT id FROM users WHERE student_no='01'),100,'Bogus',0);`);
+  sqlFails('CHECK 布林非 0/1 被擋', `UPDATE users SET is_disabled=2 WHERE student_no='01';`);
+  sqlFails('RESTRICT 刪班級被擋', `DELETE FROM classes WHERE class_id='demo';`);
+  // 跨班級參照：另建一班與其學生，demo 班訂單指向該學生應被複合 FK 擋下
+  sqlOk('建立第二班測試資料', `
+INSERT INTO classes (id,class_id,name,created_at,updated_at) VALUES ('exc-class-id','exc-class','測試班',0,0);
+INSERT INTO users (id,class_id,student_no,seat_no,student_name,role,created_at,updated_at) VALUES ('exc-user-x','exc-class','01','01','跨班生','Student',0,0);
+INSERT INTO stores (id,class_id,name,created_at,updated_at) VALUES ('exc-store','demo','約束店',0,0);
+INSERT INTO sessions (id,class_id,store_id,order_date,cutoff_at,cutoff_iso,week_label,created_at,updated_at) VALUES ('exc-session','demo','exc-store','2026-01-01',1,'2026-01-01T00:00:00.000Z','2026-W1',0,0);`);
+  sqlFails('複合 FK 跨班級訂單被擋', `INSERT INTO orders (id,class_id,session_id,user_id,created_at,updated_at) VALUES ('exc-xorder','demo','exc-session','exc-user-x',0,0);`);
+  sqlFails('RESTRICT 刪有場次的店家被擋', `DELETE FROM stores WHERE id='exc-store';`);
+  // CASCADE：刪跨班學生，其 token 應連帶刪除
+  sqlOk('CASCADE 前置 token', `INSERT INTO auth_tokens (id,class_id,user_id,token_hash,expires_at,created_at) VALUES ('exc-token','exc-class','exc-user-x','exc-hash',9999999999999,0);`);
+  sqlOk('CASCADE 刪學生連帶 token', `DELETE FROM users WHERE id='exc-user-x';`);
+  {
+    let tokenLeft = true;
+    try { execSql(`INSERT INTO auth_tokens (id,class_id,user_id,token_hash,expires_at,created_at) VALUES ('exc-token2','exc-class','exc-user-x','exc-hash',9999999999999,0);`, '/tmp/health-exc/exc-constraint.sql'); } catch { tokenLeft = false; }
+    check('CASCADE 後 token 已不存在（同 hash 可重用需先過 FK，孤兒被擋）', tokenLeft === false);
+  }
+  sqlOk('清理約束測試資料', `
+DELETE FROM sessions WHERE id='exc-session';
+DELETE FROM stores WHERE id='exc-store';
+DELETE FROM classes WHERE class_id='exc-class';`);
+  // 還原驗證對齊約束：含負交易金額（錢包扣款）的備份 dryRun 不應被整批拒絕
+  // （外部 SQL 直接寫入 persist DB 後，dev server 首個請求可能連線中斷，先 warmup）
+  for (let i = 0; i < 5; i++) { try { const h = await fetch(`${BASE}/api/health`); if (h.ok) break; } catch { /* retry */ } }
+  const restoreDry = await gas('adminRestoreBackup', {
+    dryRun: true,
+    tables: { transactions: [{ id: 'exc-restore-tx', class_id: 'demo', user_id: 'u', amount_cents: -5000, kind: 'Wallet', created_at: 0 }] },
+  }, adminToken);
+  expectOk('還原 dryRun 接受負交易金額', restoreDry);
+  expectFail('還原 dryRun 拒絕 0 交易金額', await gas('adminRestoreBackup', {
+    dryRun: true,
+    tables: { transactions: [{ id: 'exc-restore-tx0', class_id: 'demo', user_id: 'u', amount_cents: 0, kind: 'Wallet', created_at: 0 }] },
+  }, adminToken));
+
   // ---------- 6. 錯誤回應格式統計 ----------
   section('6 錯誤回應格式一致性統計');
   console.log(`  HTTP status 分布：${JSON.stringify(statusCounts)}`);

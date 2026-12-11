@@ -87,3 +87,43 @@
 - 健檢內容與修復清單見 `docs/HEALTH_CHECK.md`；新增 `scripts/exception-test.mjs`（362 項）。
 - 本機測試全過：validate 108/108、validate-parity 56/56、security 46/46、load 通過、test-push 8/8、exception-test 362/362。
 - 線上驗證：health ok；`getPublicConfig`（Origin pages.dev）回正確 ACAO、`pushConfigured: true`；惡意來源無 ACAO；座號 01 預設密碼登入成功且 `mustChangePassword=true`（未完成首次設定）；圖示 200 PNG；線上 app.js／sw.js 與本機 md5 一致。瀏覽器實際渲染留待 parent agent 補做。
+
+## 資料庫約束重建同步（2026-12-11 晚間，100%）
+
+- 使用者核准修正健檢殘餘風險第一點（Schema 無 FK/CHECK），並追加要求驗證
+  資料量成長效率（不要資料一多就查很久）。
+- Cloudflare D1：已套用 `migrations/0004_constraints.sql` 到正式庫
+  （24 表全數重建：40 條 FK 參照含複合 FK 防跨班級、52 個 CHECK、
+  UNIQUE (class_id, id) 補齊、效率索引；147 句逐表以 D1 API 套用）。
+  套用前：唯讀匯出全部表備份至本機
+  `migration/backups/prod-d1-pre-0004-2026-12-11.json`（含帳號資料，
+  絕不推 GitHub，已加入 .gitignore）、約束預檢 14 項全零。
+  套用後：列數與備份一致（37 帳號、36 待首次設定、訂單 0、場次 0、店家 3、
+  推播訂閱 1）、孤兒與 CHECK 違反寫入實測被擋且無殘留、索引 51 個。
+  注意：正式庫無 d1_migrations 表（歷來 migration 皆以 API 套用），
+  日後勿直接 `wrangler d1 migrations apply --remote`（會從 0001 重跑）。
+  部署順序：先套 migration 再部署 Worker（topUp/resolveContext 使用
+  INDEXED BY idx_orders_unpaid，索引不存在會報錯）。
+- Worker：重新部署（esbuild bundle、plain_text 綁定
+  APP_NAME／TIMEZONE／ALLOWED_ORIGINS＋D1，`keep_bindings: ["secret_text"]`
+  VAPID 三個 secret 確認保留，Cron `0 * * * *` 確認仍在）。
+  程式配合修改：reset/restore 刪除改子表先行、約束違反轉結構化錯誤
+  （FK 409／CHECK 400／UNIQUE 409）、還原驗證允許負交易金額、
+  Cron 清理有界（LIMIT 1000）＋查詢改寫（bootstrap/resolveContext/
+  週結算/Cron 催繳/topUp，見 HEALTH_CHECK.md 效率段）。
+  前端未改，sw.js 快取名稱維持 `ordering-master-v4`。
+- 本機測試全過：validate 108/108、validate-parity 56/56、security 46/46、
+  load 通過（併發下單僅 1 成功、錢包只扣一次）、test-push 8/8、
+  exception-test 378/378（新增 16 項約束案例）。
+  三學年合成資料（訂單 50,509、交易 100,000）重建 1.5 秒、
+  integrity/FK check 乾淨、熱門查詢延遲見 HEALTH_CHECK.md。
+- 線上驗證：health ok；`getPublicConfig`（Origin pages.dev）回正確 ACAO、
+  `pushConfigured: true`；惡意來源無 ACAO；座號 01 預設密碼登入成功且
+  `mustChangePassword=true`（未完成首次設定）；圖示 200 PNG；
+  線上前端檔案與本機 md5 一致。瀏覽器實際渲染留待 parent agent 補做。
+- 回滾方案：約束重建不可逆（舊 schema 無 FK/CHECK，無法以 ALTER 還原）。
+  若新約束擋住合法流程：先以程式修正配合約束（首選）；真需回滾時，
+  以套用前備份 `migration/backups/prod-d1-pre-0004-2026-12-11.json`
+  為準，重建舊 schema 表並匯回資料（備份後的新寫入需另行對帳），
+  同時 Worker 回退至不含 INDEXED BY 的版本。正式資料量小（訂單 0），
+  回滾成本低，但備份檔含帳號雜湊，保管比照密鑰。

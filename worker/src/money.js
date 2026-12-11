@@ -185,7 +185,9 @@ export async function topUp(db, { classId, userId, amountCents }) {
   const user = await qOne(db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [userId, classId]);
   if (!user) throw appError('USER_NOT_FOUND', '找不到使用者。');
   const now = nowMs();
-  const unpaid = await db.prepare(`SELECT o.* FROM orders o JOIN sessions s ON s.id = o.session_id
+  // INDEXED BY 未結清 partial index：planner 原本為 ORDER BY 改掃本人全部歷史訂單
+  // （三學年資料實測 3.4ms -> 0.2ms）。索引由 migration 0004 建立，部署順序須先套 migration。
+  const unpaid = await db.prepare(`SELECT o.* FROM orders o INDEXED BY idx_orders_unpaid JOIN sessions s ON s.id = o.session_id
     WHERE o.user_id = ? AND o.class_id = ? AND o.is_deleted = 0 AND o.payment_status IN ('UnpaidCash','PartiallyPaid')
     AND s.order_date <= ? ORDER BY o.created_at ASC`).bind(userId, classId, taipeiDateString()).all();
   // 舊 fn_topup 最終版語意：只抵「order_date <= 今天」的欠單（含今日場次，尚未到截止也抵）；未來場次不抵。

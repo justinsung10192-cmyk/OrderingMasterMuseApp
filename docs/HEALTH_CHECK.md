@@ -83,8 +83,51 @@ test-push 8/8、exception-test 362/362。
 
 ## 殘餘風險（誠實列出，非零風險）
 
-- Schema 無 FK、幾乎無 CHECK：靠寫入端驗證；直接寫 DB 仍可寫入孤兒/負值。
-  全面加 FK/CHECK 需重建 24 張表，建議在正式資料量仍小時另行排程。
+- ~~Schema 無 FK、幾乎無 CHECK~~ **已修復（2026-12-11 晚間，使用者核准）**：
+  migration 0004 重建全部 24 張表，加入 40 條 FK 參照（含複合 FK
+  (class_id, user_id/store_id/session_id/order_id) 防跨班級參照）、52 個 CHECK
+  （金額非負/交易非零、狀態列舉、布林 0/1、prior/wallet/treat 不超過總額）、
+  UNIQUE 補齊（父表 (class_id, id) 供複合 FK）與效率索引（見下）。
+  ON DELETE：金流 RESTRICT、短命資料 CASCADE、可空參照 SET NULL；
+  log 表（audit_log、calendar_event_logs）與 calendar_events.created_by
+  刻意不加 actor/event FK（紀錄須保留、還原不刪 audit_log）。
+  程式配合：reset/restore 改子表先刪、約束違反轉結構化錯誤（FK 409／CHECK 400／
+  UNIQUE 409，不洩漏 SQL）、還原驗證允許負交易金額（原整批拒絕含扣款的真實備份）。
+  驗證：本機重建前後逐表 checksum 一致；三學年合成資料（訂單 50,509、交易
+  100,000）重建 1.5 秒、integrity/FK check 乾淨；正式 D1 套用前備份＋預檢全零，
+  套用後列數一致、孤兒/CHECK 寫入實測被擋且無殘留。exception-test 增至 378 項。
+
+## 資料量成長效率（2026-12-11 晚間，使用者追加要求）
+
+三學年合成資料（37 人、600 上課日、每天 3 場次：訂單 50,509、交易 100,000、
+核銷 22,200、投票 13,320、audit 49,800、每日菜單 12,000）EXPLAIN＋延遲量測，
+migration 0004 索引與查詢改寫前後對照（本機 sqlite 中位數）：
+
+| 查詢 | 改前 | 改後 | 修法 |
+|---|---|---|---|
+| 備份匯出交易分頁（500/頁） | 85.6ms | 0.83ms | (class_id, id) 索引 ×7 表 |
+| 備份匯出訂單分頁 | 29.9ms | 1.32ms | 同上 |
+| Cron 欠繳催繳 | 16.2ms | ~1.8ms | EXISTS＋未結清 partial index 驅動 |
+| 總覽欠款聚合 | 5.6ms | 0.70ms | idx_orders_unpaid partial index |
+| 逾期清單 | 7.1ms | 2.1ms | 同上 |
+| 錢包欠款聚合 | 3.1ms | 0.02ms | 同上 |
+| 儲值抵欠查詢 | 3.4ms | 0.2ms | INDEXED BY idx_orders_unpaid |
+| getBootstrap 本人訂單 | 4.1ms | 0.3ms | CROSS JOIN 場次窗驅動 |
+| 核銷 resolveContext | 4.0ms | 分拆兩查詢 | 今日（場次驅動）＋未結清（partial index） |
+| 週結算未結清 | 5.8ms | 0.6ms | CROSS JOIN 該週場次驅動 |
+| Cron 清理（核銷/冪等） | 全表掃描 | 走索引 | (status, expires_at)/(created_at)/(updated_at) 索引＋每句 LIMIT 1000 有界 |
+| 請假管理列表 | 0.76ms | 0.22ms | (class_id, leave_date DESC) |
+
+其餘熱門查詢（getSession 菜單、錢包歷史含深分頁、投票 tally、PIN 查詢、
+活動紀錄、每日菜單月查詢）改前即走索引，三學年規模皆 <1ms。
+列表型 API 皆有 LIMIT/分頁、回傳有界。API 層實測（本機 dev＋三學年 DB）：
+getBootstrap 中位數 41ms、dashboard 47ms、錢包歷史 37ms（與小資料量同級，
+主要為本機 dev 固定開銷）；37 人併發 getBootstrap 37/37、牆鐘 510ms。
+結論：三學年資料量下下課尖峰仍綽綽有餘，查詢成本不隨歷史資料線性成長
+（未結清 partial index 只含未結清子集、日期窗查詢只碰窗內場次）。
+累積型表清理：auth_tokens/核銷（30 天）/冪等鍵（7 天）/login_attempts 由 Cron
+有界清理且有索引；transactions/audit_log 為帳目與稽核紀錄刻意保留，
+查詢皆走 (user/class, created_at) 索引，成長不影響熱門路徑。
 - PIN 以無鹽 SHA-256 儲存（4 位數，DB 外洩可反查）；已有限流與作廢舊碼，
   改 HMAC 需新增 Worker secret，待使用者同意再做。
 - 共用預設密碼 lunch1234、記住密碼明文存 localStorage：使用者指定保留的

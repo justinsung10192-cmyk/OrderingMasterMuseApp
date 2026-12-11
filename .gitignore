@@ -8,3 +8,5 @@ tools/migration/imports/
 tools/migration/*.json
 !tools/migration/README.md
 scripts/seed-output.json
+
+migration/backups/

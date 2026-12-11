@@ -460,7 +460,8 @@ export const adminActions = {
   },
   async adminResetAllData(data, ctx) {
     if (data.confirm !== 'RESET-ALL') throw appError('INVALID_INPUT', '請傳入 confirm=RESET-ALL 以確認清除全部資料。');
-    const tables = ['orders', 'transactions', 'verification_records', 'votes', 'sessions', 'holidays', 'menu_items', 'recurring_menu', 'stores', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'auth_tokens', 'audit_log', 'changelog'];
+    // 刪除順序子表先行（migration 0004 起 FK 強制執行，父表先刪會被 RESTRICT 擋下）
+    const tables = ['transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog'];
     // 單一 batch 原子清除（中途失敗整批 rollback，不留半套資料）
     await ctx.db.batch([
       ...tables.map((t) => stmt(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId])),
@@ -557,7 +558,11 @@ export const adminActions = {
         }
         for (const [col, val] of Object.entries(row)) {
           if (val === undefined || val === null) continue;
-          if (/_cents$/.test(col) && (!Number.isInteger(val) || val < 0)) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為非負整數分）。`);
+          // transactions.amount_cents 可為負（錢包扣款）但不可為 0，與 DB CHECK 一致；
+          // 其餘 *_cents 皆非負。舊版一律拒負，導致含扣款紀錄的真實備份還原必被整批拒絕。
+          if (t === 'transactions' && col === 'amount_cents') {
+            if (!Number.isInteger(val) || val === 0) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為非零整數分）。`);
+          } else if (/_cents$/.test(col) && (!Number.isInteger(val) || val < 0)) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為非負整數分）。`);
           if (/^(is_|must_|duty_|pure_)/.test(col) && val !== 0 && val !== 1) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為 0 或 1）。`);
           if (typeof val === 'object') throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 型別不正確）。`);
         }
@@ -577,14 +582,17 @@ export const adminActions = {
     const written = {};
     const skipped = {};
     for (const t of RESTORE_TABLES) written[t] = 0, skipped[t] = 0;
-    // 刪除本班現有資料（classes 例外：upsert；users 最後刪，避免中途查不到帳號）
-    const deleteOrder = ['orders', 'transactions', 'verification_records', 'votes', 'sessions', 'holidays', 'menu_items', 'recurring_menu', 'stores', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'app_settings', 'changelog', 'users'];
-    // 刪除以單一 batch 原子執行；users 重建後舊 token/推播/冪等鍵一併清除避免孤兒
+    // 刪除本班現有資料（classes 例外：upsert；users 最後刪，避免中途查不到帳號；
+    // 子表先行，migration 0004 起 FK 強制執行，父表先刪會被 RESTRICT 擋下。
+    // audit_log 不刪：紀錄須保留，且 actor_id 刻意不加 FK，刪 users 不受影響）
+    const deleteOrder = ['transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'app_settings', 'changelog'];
+    // 刪除以單一 batch 原子執行；舊 token/推播/冪等鍵在 users 之前清（本班範圍）
     await ctx.db.batch([
       ...deleteOrder.map((t) => stmt(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId])),
       stmt(ctx.db, 'DELETE FROM auth_tokens WHERE class_id = ?', [ctx.classId]),
-      stmt(ctx.db, 'DELETE FROM push_subscriptions WHERE user_id NOT IN (SELECT id FROM users)', []),
-      stmt(ctx.db, 'DELETE FROM idempotency_keys WHERE user_id NOT IN (SELECT id FROM users)', []),
+      stmt(ctx.db, 'DELETE FROM push_subscriptions WHERE user_id IN (SELECT id FROM users WHERE class_id = ?)', [ctx.classId]),
+      stmt(ctx.db, 'DELETE FROM idempotency_keys WHERE user_id IN (SELECT id FROM users WHERE class_id = ?)', [ctx.classId]),
+      stmt(ctx.db, 'DELETE FROM users WHERE class_id = ?', [ctx.classId]),
     ]);
     // 寫入（依依賴順序：classes → users → stores → 其餘）
     const insertOrder = ['classes', 'users', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];

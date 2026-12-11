@@ -79,6 +79,18 @@ export default {
       return jsonResponse({ ok: true, data: result }, 200, cors);
     } catch (e) {
       if (e instanceof AppError) return jsonResponse({ ok: false, error: e.message, code: e.code }, e.status || 400, cors);
+      // DB 約束違反（migration 0004 起 FK/CHECK/UNIQUE 全面強制）轉結構化錯誤，
+      // 不回 500、不洩漏 SQL 細節（CHECK 訊息含約束表達式，絕不可原樣回傳）。
+      const msg = String(e?.message || '');
+      if (msg.includes('FOREIGN KEY constraint failed')) {
+        return jsonResponse({ ok: false, error: '參照的資料不存在或已被刪除，請重新整理後再試。', code: 'FK_CONFLICT' }, 409, cors);
+      }
+      if (msg.includes('CHECK constraint failed')) {
+        return jsonResponse({ ok: false, error: '資料不符合允許範圍，請確認後再試。', code: 'INVALID_INPUT' }, 400, cors);
+      }
+      if (msg.includes('UNIQUE constraint failed')) {
+        return jsonResponse({ ok: false, error: '資料已存在或與現有資料衝突。', code: 'DUPLICATE' }, 409, cors);
+      }
       console.error('worker error', e);
       return jsonResponse({ ok: false, error: '系統暫時無法完成此操作。', code: 'INTERNAL' }, 500, cors);
     }
@@ -130,10 +142,14 @@ async function runCron(env) {
         const lastTs = lastRow ? Date.parse(lastRow.value) : 0;
         if (lastTs && now - lastTs < remindHours * 3600 * 1000) continue;
         const threshold = now - 24 * 3600 * 1000;
-        // JOIN 一句查完（原 IN 全部歷史場次 id，>100 場撞 D1 bound parameter 上限必爆）
-        const unpaid = await qAll(db, `SELECT DISTINCT o.user_id FROM orders o JOIN sessions s ON s.id = o.session_id
-          WHERE s.class_id = ? AND s.is_deleted = 0 AND s.cutoff_at < ? AND o.is_deleted = 0
-          AND o.payment_status IN ('UnpaidCash','PartiallyPaid') LIMIT 200`, [cls.class_id, threshold]);
+        // 以未結清 partial index 為驅動表（EXISTS 查場次截止）：三學年合成資料
+        // 實測 JOIN 寫法 planner 改由全部場次驅動需 16ms，此寫法約 2ms 且不隨歷史成長。
+        const unpaid = await qAll(db, `SELECT DISTINCT o.user_id FROM orders o
+          WHERE o.class_id = ? AND o.is_deleted = 0
+          AND o.payment_status IN ('UnpaidCash','PartiallyPaid')
+          AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = o.session_id
+            AND s.class_id = ? AND s.is_deleted = 0 AND s.cutoff_at < ?)
+          LIMIT 200`, [cls.class_id, cls.class_id, threshold]);
         if (!unpaid.length) continue;
         for (const u of unpaid) {
           await sendPushToUser(db, env, u.user_id, { title: '午餐費用提醒', body: '你還有超過 24 小時未結清的午餐費用，請記得繳交。', url: '/' });
@@ -206,12 +222,15 @@ async function runCron(env) {
     console.error('cron materialize error', e);
   }
   // 6) 過期資料清理（避免 auth_tokens/核銷/冪等鍵/限流紀錄無界成長）
+  // 每句以 id/key 子查詢 LIMIT 1000 有界執行：停機久了累積再多，單句也不會
+  // 無界掃描/刪除拖慢整點工作；每小時跑一次，1000 筆/時綽綽有餘。
+  // 查詢皆有對應索引（expires_at / (status, expires_at) / created_at / updated_at）。
   try {
-    await qRun(db, 'DELETE FROM auth_tokens WHERE expires_at < ?', [now]);
-    await qRun(db, "DELETE FROM verification_records WHERE expires_at < ? AND status != 'Pending'", [now - 30 * 24 * 3600 * 1000]);
-    await qRun(db, "UPDATE verification_records SET status = 'Expired' WHERE status = 'Pending' AND expires_at < ?", [now]);
-    await qRun(db, 'DELETE FROM idempotency_keys WHERE created_at < ?', [now - 7 * 24 * 3600 * 1000]);
-    await qRun(db, 'DELETE FROM login_attempts WHERE updated_at < ? AND locked_until < ?', [now - 24 * 3600 * 1000, now]);
+    await qRun(db, 'DELETE FROM auth_tokens WHERE id IN (SELECT id FROM auth_tokens WHERE expires_at < ? LIMIT 1000)', [now]);
+    await qRun(db, "DELETE FROM verification_records WHERE id IN (SELECT id FROM verification_records WHERE status IN ('Resolved','Expired') AND expires_at < ? LIMIT 1000)", [now - 30 * 24 * 3600 * 1000]);
+    await qRun(db, "UPDATE verification_records SET status = 'Expired' WHERE id IN (SELECT id FROM verification_records WHERE status = 'Pending' AND expires_at < ? LIMIT 1000)", [now]);
+    await qRun(db, 'DELETE FROM idempotency_keys WHERE key IN (SELECT key FROM idempotency_keys WHERE created_at < ? LIMIT 1000)', [now - 7 * 24 * 3600 * 1000]);
+    await qRun(db, 'DELETE FROM login_attempts WHERE key IN (SELECT key FROM login_attempts WHERE updated_at < ? AND locked_until < ? LIMIT 1000)', [now - 24 * 3600 * 1000, now]);
   } catch (e) {
     console.error('cron cleanup error', e);
   }
