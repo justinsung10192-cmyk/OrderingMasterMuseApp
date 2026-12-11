@@ -11,6 +11,14 @@
 - Pages：`ordering-master`，https://ordering-master.pages.dev（GitHub 連動自動部署）
   - 前端目錄 `frontend/`，無建置步驟
 
+## 部署時發現並修掉的問題
+
+- **seed 帳號全部停用（2026-12-11 部署驗證時發現）**：`scripts/seed.mjs` 誤把
+  `is_disabled` 寫成 1，舊種子應為 false；上線驗證時以正確預設密碼登入回 `DISABLED`。
+  已修正 seed.mjs（改為 0）並推上 GitHub（commit `642defe2`），正式 D1 已執行
+  `UPDATE users SET is_disabled=0`（37 筆），重測登入成功、`mustChangePassword=true`。
+  本機測試沒抓到是因為 `validate.mjs` 重設測試帳號時會把 `is_disabled` 寫回 0。
+
 ## 未設定（需使用者提供或決定）
 
 - VAPID 金鑰：未設定，推播回 `not-configured`（提醒功能因此不會實際發送）
