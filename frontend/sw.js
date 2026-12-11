@@ -1,8 +1,8 @@
 // Service Worker：快取 app shell（index/styles/app），API 一律不快取。
 // 推播顯示：收到 Web Push 時顯示通知，點通知開啟首頁。
-const CACHE = 'ordering-master-v1';
+const CACHE = 'ordering-master-v2';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.json'];
-self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
+self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => Promise.all(SHELL.map((u) => c.add(new Request(u, { cache: 'reload' }))))).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);

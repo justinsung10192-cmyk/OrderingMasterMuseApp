@@ -55,6 +55,12 @@
 
 - **PWA 圖示 PNG 未上線**：`frontend/icons/icon-192.png`／`icon-512.png` 是二進位檔，GitHub snapshot push 只接受 UTF-8 文字，無法推上 repo；線上 `/icons/*.png` 會 fallback 回 index.html（非致命，網站功能正常，僅 PWA 安裝圖示缺失）。`favicon.svg`（文字檔）已在 repo 內。後續可用 wrangler pages 直接上傳補上，或改由可推文字檔的方式提供圖示。
 
+## 部署檢查清單（每次發版前核對）
+
+- **改了前端檔案（`frontend/` 任一檔）就要換 `frontend/sw.js` 的快取名稱**（`CACHE = 'ordering-master-vN'` 版號 +1）：Service Worker 是 cache-first，`sw.js` 內容不變瀏覽器就不會重新安裝，舊快取裡的舊版檔案會一直被拿出來用。2026-12-11 就發生過：畫面升級上線後，使用者開起來還是舊版，就是因為快取名稱停在 v1。修復：快取名稱改為 `ordering-master-v2`，install 階段改用 `new Request(url, { cache: 'reload' })` 逐一抓檔，確保裝進去的是最新檔案；activate 階段原本就會刪掉非目前名稱的舊快取。
+- Worker 上傳時 vars 必須用 `plain_text` 綁定，不要用 metadata `vars`（否則會被 API 忽略，CORS 再次失效）。
+- 推 GitHub 前確認 `migration/converted-backup-2026-12-11.json`（含學生真實個資）不在推送清單內。
+
 ## 未設定（需使用者提供或決定）
 
 - VAPID 金鑰：未設定，推播回 `not-configured`（提醒功能因此不會實際發送）
