@@ -124,3 +124,59 @@
 - AI 菜單辨識、雄中合作社爬蟲（需 API 金鑰／外部網站，未設定；未設定時明確報錯）。
 - 雲端部署後的行為（本次只測本機 wrangler dev；D1 遠端、Pages、Cron Triggers 未跑）。
 - 完整 live 資料遷移（備份檔不完整，見 MIGRATION.md；遷移工具只做過 dry-run）。
+
+## 7. UI 升級＋功能補齊（2026-12-11，v1.1）
+
+> 對照審計見 `docs/PARITY_AUDIT.md`（舊系統 91 項：補齊前已涵蓋 41／部分涵蓋 38／缺失 5；
+> 補齊後已涵蓋 83／部分涵蓋 1（#22 手動刷新，刻意決策）／缺失 0／待金鑰 6／RFID 排除 1）。
+> 本節測試全部在本機完成：`npx wrangler dev`（:8787）＋本地 D1（已重建，`migrations/0001`＋新增
+> `migrations/0002_calendar_category.sql`，再 `seed.mjs` 37 組帳號）。
+> 沒有推 GitHub、沒有部署到 Cloudflare、沒有動舊系統、沒有動正式 D1。
+
+### 7.1 改了什麼
+
+- **畫面升級**（`frontend/styles.css` 全面重寫，約 8.9 KB；`frontend/app.js` 渲染 HTML 配合）：
+  現代手機 App 風格——品牌深綠 `#1e3a2f` 不變（theme-color 體系未動）、圓角 18px 卡片＋柔和陰影、
+  漸層頁首＋錢包 pill、毛玻璃底部導覽＋作用中 pill、按鈕最小 44px、focus ring、
+  底部滑出式 modal（含抓柄）、登入頁大 hero；手機直式優先，桌機以 720px 置中欄位呈現。
+  訂餐頁改週／日分組折疊＋每場次即時截止倒數（1 秒更新，1 小時內紅字）；行事曆改月曆格狀檢視
+  （分類色塊、選日面板）；錢包頁補我的訂單＋尚欠現金；管理後台各分頁版面同步整理。
+  補上先前被引用但不存在的 PWA 圖示：`frontend/icons/icon-192.png`、`icon-512.png`、`favicon.svg`。
+- **功能補齊**（後端 8 項＋前端 37 項入口，詳見 `docs/PARITY_AUDIT.md`「補齊紀錄」）：
+  後端：師長 `calendarLogs` 權限、行事曆分類（migration 0002）、Cron 行事曆提醒（第 4 步）、
+  Cron 固定店家補展開（第 5 步）、總覽 `dutyStudents`、請客場次欄位補齊、GitHub commits 合併進
+  更新日誌、守門式線上備份還原、活動日誌豐富化（座號／姓名／中文類型／金額）。
+  前端：管理後台全部缺口（場次編輯／搬移／關閉／刪除、請客場次、固定店家、補單／改單、取消訂單、
+  刪除帳號、免值日、調帳、週結算、部分繳費、批次品項／調價、品項編輯器、AI 辨識／爬蟲匯入、
+  AI 設定、公告、廣播、日誌管理、備份還原、推薦管理、值日指派、逾期清單、單日彙總、安裝按鈕），
+  以及行事曆 CRUD／月曆格／異動紀錄／我的請假、錢包訂單清單、核銷照片掃碼、師長導覽。
+  順手修掉 3 個舊 bug：菜單頁誤讀 `c.menuItems` 致品項全不顯示、設定頁誤讀
+  `state.admin.settings.settings` 致欄位全空且儲存可能歸零投票上限、新增場次 handler 用錯
+  `date:` 欄位致 prompt 新增場次失效。
+
+### 7.2 測試結果（全部通過）
+
+| 腳本 | 結果 |
+|---|---|
+| `node scripts/validate.mjs`（功能，舊 108 項） | **108/108 PASS**（重跑，補齊後無迴歸） |
+| `node scripts/validate-parity.mjs`（新增，專測補齊行為） | **28/28 PASS**：行事曆分類寫入／更新／非法分類拒絕、總覽 `dutyStudents`、請客場次欄位（`storeName`／`cutoffTime`／`isOpen`／`treatRemaining`／`totalFree`）、日誌帶 `id` 且可新增／刪除、備份還原 dry-run／格式錯誤拒絕／無確認字串拒絕、活動日誌含 `actorSeatNo`／`actorName`／`actionLabel` |
+| `node scripts/load-test.mjs`（壓力） | **通過**：併發下單 20 次只成功 1 次、錢包 $950 恰好扣一次、併發結帳 10 次只成功 1 次；讀取中位數 getBootstrap 28ms／getSession 27ms／adminGetDashboard 31ms，失敗 0 次 |
+| `node scripts/security-test.mjs`（資安＋滲透） | **46/46 PASS**（重跑，補齊後無迴歸） |
+| `node --check`（全部 JS） | 前端 `app.js`、Worker 全部 handler、`validate-parity.mjs` 全過 |
+| 前端靜態檔案 | 本機 `http.server` 驗證 `index.html`／`styles.css`／`app.js`／`manifest.json`／`icons/icon-192.png` 皆 200 |
+
+### 7.3 本輪測試中發現的事項（已處理／待追蹤）
+
+| # | 事項 | 處理 |
+|---|---|---|
+| 1 | 後端子代理驗證時在本機留了一個 wrangler dev 在跑（:8787），本輪啟動新伺服器時撞 port；另本機 D1 曾被其驗證流程改動（管理員密碼、測試帳號、還原寫入）。 | 非產品問題。已 kill 舊伺服器、刪除本機 D1 state 後重建（migrations＋seed），再跑全部測試。 |
+| 2 | 值日生人數：舊邏輯每天取 2 位，任務描述寫「通常 1 位」。 | 照舊邏輯維持 2 位（架構重寫、功能與舊一致）；若使用者要改 1 位再調整。 |
+| 3 | `getChangelog` 的 GitHub 合併成功路徑無法在本機實證：本機 workerd 對 `api.github.com` 的 fetch 因沙箱 TLS 問題失敗（curl 同網址則 200），失敗退回 DB 日誌的路徑已實證；成功路徑以 mock 單元測試驗證通過。 | 部署後在正式環境實測一次（正式 Workers 對外 fetch 正常）。 |
+| 4 | Cron 第 5 步（固定店家補展開）在無 VAPID 時也會跑。 | 刻意如此：舊 `api/cron.js` 的 `materializeRecurring` 本來就不依賴推播設定；若維持「無 VAPID 整個 runCron 不跑」，#19 在未設金鑰環境永遠不生效。 |
+
+### 7.4 仍待使用者決定的事（與 v1 相同，未變）
+
+- AI 金鑰（Gemini／OpenAI）與 VAPID 金鑰仍未設定：AI 辨識／爬蟲／推播功能程式與前端入口皆已就緒，
+  未設定時明確報錯、不假裝運作；需使用者提供金鑰才能實際使用。
+- 無全域速率限制（建議 Cloudflare WAF／Rate Limiting，見 §4）。
+- 共用預設密碼 `lunch1234` 與記住密碼明文存 localStorage（照舊系統保留，見 §4）。

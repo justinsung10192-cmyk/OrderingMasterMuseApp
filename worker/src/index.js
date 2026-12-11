@@ -2,8 +2,8 @@
 // 前端與舊流程不需改呼叫方式）+ GET /api/health + Workers Cron Triggers 提醒。
 // 權限模型：PUBLIC 動作不需登入；ADMIN 動作需 Admin；Teacher 僅能用行事曆與個人設定。
 // CORS：只允許 ALLOWED_ORIGINS（環境變數，以逗號分隔）；未設定時不回 Access-Control-Allow-Origin。
-import { AppError, appError, jsonResponse, corsHeaders, taipeiDateString } from './lib.js';
-import { qOne, qAll, qRun } from './db.js';
+import { AppError, appError, jsonResponse, corsHeaders, taipeiDateString, taipeiLocalToMs, weekLabelOf } from './lib.js';
+import { qOne, qAll, qRun, getSetting, setSetting } from './db.js';
 import { validateSession } from './auth.js';
 import { coreActions } from './handlers-core.js';
 import { adminActions } from './handlers-admin.js';
@@ -14,7 +14,7 @@ const HANDLERS = { ...coreActions, ...adminActions, ...extraActions };
 const PUBLIC = new Set(['getPublicConfig', 'login']); // completeSetup 需登入（以預設密碼登入後、must_change_password 狀態下呼叫），照舊系統
 const TEACHER_ALLOWED = new Set([
   'getBootstrap', 'getMe', 'getSession', 'getChangelog',
-  'calendarList', 'calendarCreate', 'calendarUpdate', 'calendarDelete',
+  'calendarList', 'calendarCreate', 'calendarUpdate', 'calendarDelete', 'calendarLogs',
   'completeSetup', 'updateProfile', 'changePassword', 'logout',
   'pushSubscribe', 'pushUnsubscribe',
 ]);
@@ -60,7 +60,7 @@ export default {
       if (!PUBLIC.has(action)) {
         context.user = await validateSession(env.DB, token);
         context.classId = context.user.class_id || 'demo';
-        if (ADMIN.has(action) && context.user.role !== 'Admin') throw appError('FORBIDDEN', '需要管理員權限。', 403);
+        if (ADMIN.has(action) && context.user.role !== 'Admin' && !(context.user.role === 'Teacher' && action === 'calendarLogs')) throw appError('FORBIDDEN', '需要管理員權限。', 403);
         if (context.user.role === 'Teacher' && !TEACHER_ALLOWED.has(action)) throw appError('FORBIDDEN', '師長帳號僅能使用行事曆與個人設定。', 403);
         // 首次設定未完成者：除完成設定相關動作外，一律擋下（舊系統只在 completeSetup 檢查，
         // 但 getBootstrap 等動作會讓未改密碼者繼續使用；新版在路由層統一擋）
@@ -77,7 +77,8 @@ export default {
     }
   },
 
-  // Workers Cron Triggers（每小時）：訂餐開始補發、即將截止提醒、欠繳催繳。
+  // Workers Cron Triggers（每小時）：訂餐開始補發、即將截止提醒、欠繳催繳、
+  // 行事曆提醒（#59）、固定店家補展開（#19）。推播步驟需 VAPID，未設定時只跑補展開。
   // 舊系統用 Supabase pg_cron + pg_net 呼叫 /api/cron?secret=…；新版改 Cron Triggers，
   // 不再把 secret 放 URL。
   async scheduled(event, env, ctx) {
@@ -88,51 +89,112 @@ export default {
 async function runCron(env) {
   const db = env.DB;
   const now = Date.now();
-  const result = { startNotices: 0, cutoffReminders: 0, overdueReminders: 0 };
-  if (!pushConfigured(env)) return { ...result, pushConfigured: false };
-  try {
-    // 1) 訂餐開始（已開放但未通知）
-    const startSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND start_notice_sent = 0');
-    for (const s of startSessions) {
-      const store = await qOne(db, 'SELECT name FROM stores WHERE id = ?', [s.store_id]);
-      await sendPushToClass(db, env, s.class_id, { title: '訂餐開始囉！', body: `「${store?.name || '訂餐'}」${s.order_date} 已開放訂餐。`, url: '/' });
-      await qRun(db, 'UPDATE sessions SET start_notice_sent = 1 WHERE id = ?', [s.id]);
-      result.startNotices++;
-    }
-    // 2) 即將截止（1 小時內）
-    const horizon = now + 60 * 60 * 1000;
-    const cutoffSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND cutoff_reminder_sent = 0 AND cutoff_at <= ? AND cutoff_at >= ?', [horizon, now]);
-    const userIds = new Set();
-    for (const s of cutoffSessions) {
-      const orders = await qAll(db, 'SELECT user_id FROM orders WHERE session_id = ? AND is_deleted = 0', [s.id]);
-      for (const o of orders) userIds.add(o.user_id);
-    }
-    for (const uid of userIds) {
-      await sendPushToUser(db, env, uid, { title: '訂餐即將截止', body: '你的訂餐將於 1 小時內截止，記得確認訂單。', url: '/' });
-      result.cutoffReminders++;
-    }
-    for (const s of cutoffSessions) await qRun(db, 'UPDATE sessions SET cutoff_reminder_sent = 1 WHERE id = ?', [s.id]);
-    // 3) 欠繳催繳（截止超過 24 小時仍未結清；依班級設定的間隔節流）
-    const classes = await qAll(db, 'SELECT * FROM classes');
-    for (const cls of classes) {
-      const remindHours = Number(cls.overdue_remind_hours || 24);
-      const lastRow = await qOne(db, "SELECT value FROM app_settings WHERE class_id = ? AND key = 'last_overdue_reminder'", [cls.class_id]);
-      const lastTs = lastRow ? Date.parse(lastRow.value) : 0;
-      if (lastTs && now - lastTs < remindHours * 3600 * 1000) continue;
-      const threshold = now - 24 * 3600 * 1000;
-      const expired = await qAll(db, 'SELECT id FROM sessions WHERE class_id = ? AND is_deleted = 0 AND cutoff_at < ?', [cls.class_id, threshold]);
-      if (!expired.length) continue;
-      const sids = expired.map((s) => s.id);
-      const unpaid = await qAll(db, `SELECT DISTINCT user_id FROM orders WHERE session_id IN (${sids.map(() => '?').join(',')}) AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, sids);
-      for (const u of unpaid) {
-        await sendPushToUser(db, env, u.user_id, { title: '午餐費用提醒', body: '你還有超過 24 小時未結清的午餐費用，請記得繳交。', url: '/' });
-        result.overdueReminders++;
+  const result = { startNotices: 0, cutoffReminders: 0, overdueReminders: 0, calendarReminders: 0, materialized: 0, pushConfigured: pushConfigured(env) };
+  // 推播步驟（1–4）需 VAPID；未設定時跳過推播，但第 5 步固定店家補展開仍要跑
+  // （舊系統 api/cron.js 的 materializeRecurring 不依賴推播設定，每小時無條件執行）。
+  if (result.pushConfigured) {
+    try {
+      // 1) 訂餐開始（已開放但未通知）
+      const startSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND start_notice_sent = 0');
+      for (const s of startSessions) {
+        const store = await qOne(db, 'SELECT name FROM stores WHERE id = ?', [s.store_id]);
+        await sendPushToClass(db, env, s.class_id, { title: '訂餐開始囉！', body: `「${store?.name || '訂餐'}」${s.order_date} 已開放訂餐。`, url: '/' });
+        await qRun(db, 'UPDATE sessions SET start_notice_sent = 1 WHERE id = ?', [s.id]);
+        result.startNotices++;
       }
-      await qRun(db, `INSERT INTO app_settings (id, class_id, key, value, updated_at) VALUES (?, ?, 'last_overdue_reminder', ?, ?) ON CONFLICT(class_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        [crypto.randomUUID(), cls.class_id, new Date(now).toISOString(), now]);
+      // 2) 即將截止（1 小時內）
+      const horizon = now + 60 * 60 * 1000;
+      const cutoffSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND cutoff_reminder_sent = 0 AND cutoff_at <= ? AND cutoff_at >= ?', [horizon, now]);
+      const userIds = new Set();
+      for (const s of cutoffSessions) {
+        const orders = await qAll(db, 'SELECT user_id FROM orders WHERE session_id = ? AND is_deleted = 0', [s.id]);
+        for (const o of orders) userIds.add(o.user_id);
+      }
+      for (const uid of userIds) {
+        await sendPushToUser(db, env, uid, { title: '訂餐即將截止', body: '你的訂餐將於 1 小時內截止，記得確認訂單。', url: '/' });
+        result.cutoffReminders++;
+      }
+      for (const s of cutoffSessions) await qRun(db, 'UPDATE sessions SET cutoff_reminder_sent = 1 WHERE id = ?', [s.id]);
+      // 3) 欠繳催繳（截止超過 24 小時仍未結清；依班級設定的間隔節流）
+      const classes = await qAll(db, 'SELECT * FROM classes');
+      for (const cls of classes) {
+        const remindHours = Number(cls.overdue_remind_hours || 24);
+        const lastRow = await qOne(db, "SELECT value FROM app_settings WHERE class_id = ? AND key = 'last_overdue_reminder'", [cls.class_id]);
+        const lastTs = lastRow ? Date.parse(lastRow.value) : 0;
+        if (lastTs && now - lastTs < remindHours * 3600 * 1000) continue;
+        const threshold = now - 24 * 3600 * 1000;
+        const expired = await qAll(db, 'SELECT id FROM sessions WHERE class_id = ? AND is_deleted = 0 AND cutoff_at < ?', [cls.class_id, threshold]);
+        if (!expired.length) continue;
+        const sids = expired.map((s) => s.id);
+        const unpaid = await qAll(db, `SELECT DISTINCT user_id FROM orders WHERE session_id IN (${sids.map(() => '?').join(',')}) AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')`, sids);
+        for (const u of unpaid) {
+          await sendPushToUser(db, env, u.user_id, { title: '午餐費用提醒', body: '你還有超過 24 小時未結清的午餐費用，請記得繳交。', url: '/' });
+          result.overdueReminders++;
+        }
+        await qRun(db, `INSERT INTO app_settings (id, class_id, key, value, updated_at) VALUES (?, ?, 'last_overdue_reminder', ?, ?) ON CONFLICT(class_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          [crypto.randomUUID(), cls.class_id, new Date(now).toISOString(), now]);
+      }
+      // 4) 行事曆提醒（#59）：台灣時間 8:00 後，對隔天有考試／作業者全班推播一次。
+      //    以 app_settings.last_calendar_reminder（值為隔天日期 YYYY-MM-DD）節流，當天只提醒一次。
+      //    照舊系統 api/cron.js 第 4 步：無論當天有無事件都寫入，否則每小時都會重查。
+      try {
+        const taiwanNow = new Date(now + 8 * 3600 * 1000);
+        if (taiwanNow.getUTCHours() >= 8) {
+          const tomorrow = new Date(now + 8 * 3600 * 1000);
+          tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+          const tomorrowDate = tomorrow.toISOString().slice(0, 10);
+          for (const cls of classes) {
+            const lastCalendar = await getSetting(db, cls.class_id, 'last_calendar_reminder', '');
+            if (lastCalendar === tomorrowDate) continue;
+            const events = await qAll(db, "SELECT * FROM calendar_events WHERE class_id = ? AND event_date = ? AND category IN ('考試','作業')", [cls.class_id, tomorrowDate]);
+            if (events.length) {
+              const titles = [...new Set(events.map((e) => e.title))].slice(0, 5).join('、');
+              await sendPushToClass(db, env, cls.class_id, {
+                title: '明天有考試／作業',
+                body: `${tomorrowDate.slice(5).replace('-', '/')}：${titles}${events.length > 5 ? ' 等' : ''}`,
+                url: '/',
+              });
+              result.calendarReminders += events.length;
+            }
+            await setSetting(db, cls.class_id, 'last_calendar_reminder', tomorrowDate);
+          }
+        }
+      } catch (e) {
+        // 分類欄位未遷移等問題不可擋住後面的固定店家補展開
+        console.error('cron calendar reminder error', e);
+      }
+    } catch (e) {
+      console.error('cron error', e);
+    }
+  }
+  // 5) 固定店家補展開（#19）：對每個 is_active=1 的 recurring_menu，把未來 14 天內
+  //    尚未產生的場次補產生（放假除外、已有場次不重複、is_open=1、start_notice_sent=1）。
+  //    邏輯對照 adminSaveRecurring 的展開迴圈；不依賴 VAPID，每小時都跑。
+  try {
+    const recurring = await qAll(db, 'SELECT * FROM recurring_menu WHERE is_active = 1');
+    if (recurring.length) {
+      const holidays = await qAll(db, 'SELECT class_id, holiday_date FROM holidays');
+      const holidaySet = new Set(holidays.map((h) => `${h.class_id}:${h.holiday_date}`));
+      const today = taipeiDateString(now);
+      for (const rec of recurring) {
+        const cutoffTime = String(rec.cutoff_time || '');
+        if (!/^\d{2}:\d{2}$/.test(cutoffTime)) continue;
+        for (let i = 0; i < 14; i++) {
+          const d = new Date(today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i);
+          const dateStr = d.toISOString().slice(0, 10);
+          if (holidaySet.has(`${rec.class_id}:${dateStr}`)) continue;
+          const exists = await qOne(db, 'SELECT id FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0', [rec.class_id, rec.store_id, dateStr]);
+          if (exists) continue;
+          const cutoffMs = taipeiLocalToMs(dateStr, cutoffTime);
+          if (!cutoffMs) continue;
+          await qRun(db, 'INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?)',
+            [crypto.randomUUID(), rec.class_id, rec.store_id, dateStr, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(dateStr), now, now]);
+          result.materialized++;
+        }
+      }
     }
   } catch (e) {
-    console.error('cron error', e);
+    console.error('cron materialize error', e);
   }
   return result;
 }

@@ -15,6 +15,69 @@ import { refundOrder } from './money.js';
 
 function money(c) { return Math.round(Number(c || 0)) / 100; }
 
+// 線上備份還原（#77）接受的表與可寫入欄位白名單（對照 migrations/0001_init.sql＋0002）。
+// 不在白名單的欄位一律忽略，避免備份檔夾帶未知欄位寫入。
+const RESTORE_TABLES = ['classes', 'users', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
+const RESTORE_COLUMNS = {
+  classes: ['id', 'class_id', 'name', 'pure_balance_mode', 'overdue_remind_hours', 'votes_per_week', 'settlement_cutoff', 'created_at', 'updated_at'],
+  users: ['id', 'class_id', 'student_no', 'seat_no', 'student_name', 'email', 'role', 'wallet_balance_cents', 'is_disabled', 'must_change_password', 'duty_exempt', 'auth_version', 'legacy_id', 'created_at', 'updated_at'],
+  stores: ['id', 'class_id', 'name', 'sort_order', 'is_active', 'is_deleted', 'legacy_id', 'created_at', 'updated_at'],
+  menu_items: ['id', 'class_id', 'store_id', 'name', 'dish', 'price_cents', 'options_json', 'menu_date', 'is_vegetarian', 'is_active', 'is_deleted', 'sort_order', 'legacy_id', 'created_at', 'updated_at'],
+  sessions: ['id', 'class_id', 'store_id', 'order_date', 'cutoff_at', 'cutoff_iso', 'week_label', 'is_open', 'is_treat', 'treat_cap_cents', 'treat_used_cents', 'start_notice_sent', 'cutoff_reminder_sent', 'closed_at', 'is_deleted', 'legacy_id', 'created_at', 'updated_at'],
+  orders: ['id', 'class_id', 'session_id', 'user_id', 'items_json', 'total_cents', 'prior_paid_cents', 'wallet_paid_cents', 'treat_covered_cents', 'payment_status', 'pickup_status', 'note', 'is_deleted', 'legacy_id', 'created_at', 'updated_at'],
+  transactions: ['id', 'class_id', 'user_id', 'order_id', 'amount_cents', 'kind', 'note', 'created_at'],
+  verification_records: ['id', 'class_id', 'session_id', 'user_id', 'intent', 'status', 'attempts', 'expires_at', 'resolved_at', 'created_at'],
+  votes: ['id', 'class_id', 'user_id', 'store_id', 'week_label', 'created_at'],
+  holidays: ['id', 'class_id', 'holiday_date', 'note', 'created_at'],
+  recurring_menu: ['id', 'class_id', 'store_id', 'cutoff_time', 'is_active', 'created_at', 'updated_at'],
+  app_settings: ['id', 'class_id', 'key', 'value', 'updated_at'],
+  calendar_events: ['id', 'class_id', 'event_date', 'title', 'description', 'category', 'created_by', 'created_at', 'updated_at'],
+  calendar_event_logs: ['id', 'class_id', 'event_id', 'action', 'actor_id', 'detail', 'created_at'],
+  custom_debts: ['id', 'class_id', 'creditor_id', 'debtor_id', 'amount_cents', 'note', 'is_settled', 'created_at', 'updated_at'],
+  leave_requests: ['id', 'class_id', 'user_id', 'leave_date', 'reason', 'status', 'resolved_by', 'created_at', 'updated_at'],
+  menu_recommendations: ['id', 'class_id', 'user_id', 'store_name', 'note', 'created_at'],
+  duty_assignments: ['id', 'class_id', 'user_id', 'duty_date', 'created_at'],
+  changelog: ['id', 'class_id', 'version', 'title', 'body', 'source', 'created_at'],
+};
+
+// 當日值日生（#63；照舊系統 api/_actions/admin.js:16-40 computeDuty）：
+// 手動指派（duty_assignments）優先，否則依座號輪值（假日不排、不計，免值日 duty_exempt 者
+// 略過，停用者略過）。參考日＝最早場次日期（無場次時以當日為準）。
+async function computeDuty(db, classId, date) {
+  const manual = await qAll(db, 'SELECT * FROM duty_assignments WHERE class_id = ? AND duty_date = ?', [classId, date]);
+  if (manual.length) {
+    const ids = manual.map((m) => m.user_id);
+    const users = await qAll(db, `SELECT * FROM users WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+    const byId = new Map(users.map((u) => [u.id, u]));
+    return manual.map((m) => { const u = byId.get(m.user_id); return { seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號' }; });
+  }
+  const holidays = await qAll(db, 'SELECT holiday_date FROM holidays WHERE class_id = ?', [classId]);
+  const holidaySet = new Set(holidays.map((h) => h.holiday_date));
+  if (holidaySet.has(date)) return [];
+  const allUsers = await qAll(db, 'SELECT * FROM users WHERE class_id = ?', [classId]);
+  const eligible = allUsers
+    .filter((u) => !u.is_disabled && !u.duty_exempt)
+    .sort((a, b) => Number(a.seat_no) - Number(b.seat_no));
+  if (!eligible.length) return [];
+  const firstSession = await qOne(db, 'SELECT order_date FROM sessions WHERE class_id = ? AND is_deleted = 0 ORDER BY order_date ASC LIMIT 1', [classId]);
+  const refDate = firstSession?.order_date || date;
+  let dayIndex = 0;
+  const d = new Date(`${refDate}T00:00:00Z`);
+  const target = new Date(`${date}T00:00:00Z`);
+  while (d < target) {
+    d.setUTCDate(d.getUTCDate() + 1);
+    if (holidaySet.has(d.toISOString().slice(0, 10))) continue;
+    dayIndex += 1;
+  }
+  const take = eligible.length >= 2 ? 2 : 1;
+  const out = [];
+  for (let i = 0; i < take; i++) {
+    const u = eligible[(dayIndex + i) % eligible.length];
+    out.push({ seatNo: u.seat_no, studentName: u.student_name });
+  }
+  return out;
+}
+
 async function loadDaySummary(db, classId, date) {
   const sessions = await qAll(db, 'SELECT * FROM sessions WHERE class_id = ? AND order_date = ? AND is_deleted = 0 ORDER BY cutoff_at ASC', [classId, date]);
   const sids = sessions.map((s) => s.id);
@@ -229,7 +292,8 @@ export const adminActions = {
       const e = debtMap.get(o.user_id) || { userId: o.user_id, seatNo: u?.seat_no || '', studentNo: u?.student_no || '', studentName: u?.student_name || '已刪除帳號', debt: 0, orderCount: 0 };
       e.debt = Math.round((e.debt + out / 100) * 100) / 100; e.orderCount++; debtMap.set(o.user_id, e);
     }
-    return { ...summary, unpaidDebtors: [...debtMap.values()].sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo))) };
+    const dutyStudents = await computeDuty(ctx.db, ctx.classId, date);
+    return { ...summary, unpaidDebtors: [...debtMap.values()].sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo))), dutyStudents };
   },
   async adminGetDaySummary(data, ctx) {
     const date = isValidDateStr(data.date) ? data.date : taipeiDateString();
@@ -238,7 +302,33 @@ export const adminActions = {
   async adminGetActivityLog(data, ctx) {
     const limit = Math.min(100, Math.max(1, Number(data.limit || 50)));
     const rows = await qAll(ctx.db, 'SELECT * FROM audit_log WHERE class_id = ? ORDER BY created_at DESC LIMIT ?', [ctx.classId, limit]);
-    return { logs: rows.map((r) => ({ id: r.id, actorId: r.actor_id, action: r.action, targetType: r.target_type, targetId: r.target_id, detail: JSON.parse(r.detail_json || '{}'), createdAt: r.created_at })) };
+    const users = await qAll(ctx.db, 'SELECT id, seat_no, student_name FROM users WHERE class_id = ?', [ctx.classId]);
+    const userById = new Map(users.map((u) => [u.id, u]));
+    // 中文類型對照（其餘原樣回 action）
+    const ACTION_LABELS = {
+      adminTopUp: '儲值', placeOrder: '訂餐', updateOrder: '改單', deleteOrder: '取消訂單',
+      adminSettleCash: '現金結帳', adminConfirmPickup: '取餐標記', adminManualBalance: '手動調帳',
+      adminPartialPay: '部分繳費', refundOrder: '退款', adminCreateUser: '新增帳號',
+      adminBroadcast: '廣播', adminPublishWeek: '公布本週', adminSaveSession: '儲存場次',
+    };
+    // 金額欄位（皆為「分」，換算為元；依序取第一個出現的數字欄位）
+    const AMOUNT_KEYS = ['amountCents', 'totalCents', 'refundedCents', 'refundedTotalCents', 'settledCents', 'appliedCents', 'amount'];
+    return {
+      logs: rows.map((r) => {
+        let detail = {};
+        try { detail = JSON.parse(r.detail_json || '{}'); } catch { detail = {}; }
+        const actor = userById.get(r.actor_id);
+        let amount = null;
+        for (const k of AMOUNT_KEYS) {
+          if (typeof detail[k] === 'number' && Number.isFinite(detail[k])) { amount = money(detail[k]); break; }
+        }
+        return {
+          id: r.id, actorId: r.actor_id, actorSeatNo: actor?.seat_no || '', actorName: actor?.student_name || '',
+          action: r.action, actionLabel: ACTION_LABELS[r.action] || r.action,
+          targetType: r.target_type, targetId: r.target_id, detail, amount, createdAt: r.created_at,
+        };
+      }),
+    };
   },
   async adminListUsers(_data, ctx) {
     const users = await qAll(ctx.db, 'SELECT * FROM users WHERE class_id = ? ORDER BY seat_no ASC', [ctx.classId]);
@@ -349,7 +439,18 @@ export const adminActions = {
   },
   async adminGetTreatSessions(_data, ctx) {
     const rows = await qAll(ctx.db, 'SELECT * FROM sessions WHERE class_id = ? AND is_treat = 1 AND is_deleted = 0 ORDER BY order_date DESC LIMIT 50', [ctx.classId]);
-    return { sessions: rows.map((s) => ({ sessionId: s.id, orderDate: s.order_date, treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents) })) };
+    const storeIds = [...new Set(rows.map((s) => s.store_id))];
+    const stores = storeIds.length ? await qAll(ctx.db, `SELECT * FROM stores WHERE id IN (${storeIds.map(() => '?').join(',')})`, storeIds) : [];
+    const storeById = new Map(stores.map((s) => [s.id, s]));
+    return {
+      sessions: rows.map((s) => ({
+        sessionId: s.id, storeName: storeById.get(s.store_id)?.name || '未命名店家',
+        orderDate: s.order_date, cutoffTime: s.cutoff_iso, isOpen: Boolean(s.is_open),
+        treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents),
+        treatRemaining: money(Math.max(0, Number(s.treat_cap_cents || 0) - Number(s.treat_used_cents || 0))),
+        totalFree: money(s.treat_cap_cents),
+      })),
+    };
   },
   async adminResetAllData(data, ctx) {
     if (data.confirm !== 'RESET-ALL') throw appError('INVALID_INPUT', '請傳入 confirm=RESET-ALL 以確認清除全部資料。');
@@ -402,9 +503,99 @@ export const adminActions = {
     return dump;
   },
   async adminRestoreBackup(data, ctx) {
-    // v1 不提供「一鍵還原覆寫」：還原必須走離線遷移工具（tools/migration/import-supabase.mjs）
-    // 做驗證與對帳後再匯入，避免舊系統「備份檔直接寫回」造成覆蓋正式資料的風險。
-    throw appError('NOT_SUPPORTED', '還原請使用離線遷移工具（tools/migration/import-supabase.mjs）先驗證再匯入，不支援線上直接覆寫。', 501);
+    // 線上備份還原（#77，有防護）：只接受 adminExportBackup 產出的 {tables:{...}} 格式。
+    // 防護：(1) 先驗證格式，任一不符回 400、不寫入；(2) dryRun 只回筆數；
+    // (3) 真正還原須 data.confirm === 'RESTORE'；(4) 還原前把目前各表筆數寫進 audit_log；
+    // (5) 只寫入屬於本班的 rows；(6) 使用者密碼一律重設為預設密碼 lunch1234 且須重設；
+    // (7) app_settings 中含 key/secret/token/password 者跳過。
+    // 注意：classes 表不刪除重建，改為 upsert（刪除班級列會讓 getClass 失敗，風險過高）。
+    const dump = data?.tables || data?.backup?.tables;
+    if (!data || typeof data !== 'object' || !dump || typeof dump !== 'object' || Array.isArray(dump)) {
+      throw appError('INVALID_INPUT', '備份資料格式不正確（須為 adminExportBackup 產出的 {tables:{...}}）。');
+    }
+    for (const t of RESTORE_TABLES) {
+      if (dump[t] !== undefined && !Array.isArray(dump[t])) throw appError('INVALID_INPUT', `備份資料格式不正確（${t} 必須是陣列）。`);
+      if (Array.isArray(dump[t])) {
+        for (const row of dump[t]) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)) throw appError('INVALID_INPUT', `備份資料格式不正確（${t} 內每筆必須是物件）。`);
+        }
+      }
+    }
+    const dryRun = data.dryRun === true;
+    if (!dryRun && data.confirm !== 'RESTORE') throw appError('INVALID_INPUT', '還原請傳入 confirm=RESTORE 以確認覆寫本班資料。');
+    // 屬於本班的 rows：class_id 缺失或為空字串時視為本班（相容舊版全域 changelog／設定）；
+    // 非空且不符本班 class_id 者跳過。app_settings 含密鑰字樣者跳過。
+    const eligible = (table, row) => {
+      const cid = row.class_id;
+      if (cid !== undefined && cid !== null && cid !== '' && cid !== ctx.classId) return false;
+      if (table === 'app_settings' && /key|secret|token|password/i.test(String(row.key || ''))) return false;
+      return true;
+    };
+    const counts = {};
+    for (const t of RESTORE_TABLES) counts[t] = (dump[t] || []).filter((r) => eligible(t, r)).length;
+    if (dryRun) return { ok: true, dryRun: true, counts };
+    // 還原前先備份目前資料：各表筆數寫進 audit_log（一筆 adminRestoreBackup 紀錄）
+    const beforeCounts = {};
+    for (const t of RESTORE_TABLES) {
+      const row = await qOne(ctx.db, `SELECT COUNT(*) AS c FROM ${t} WHERE class_id = ?`, [ctx.classId]);
+      beforeCounts[t] = Number(row?.c || 0);
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminRestoreBackup', 'class', ctx.classId, { beforeCounts });
+    const { salt: defaultSalt, hash: defaultHash } = await defaultPasswordCredentials();
+    const written = {};
+    const skipped = {};
+    for (const t of RESTORE_TABLES) written[t] = 0, skipped[t] = 0;
+    // 刪除本班現有資料（classes 例外：upsert；users 最後刪，避免中途查不到帳號）
+    const deleteOrder = ['orders', 'transactions', 'verification_records', 'votes', 'sessions', 'holidays', 'menu_items', 'recurring_menu', 'stores', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'app_settings', 'changelog', 'users'];
+    for (const t of deleteOrder) await qRun(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId]);
+    // 寫入（依依賴順序：classes → users → stores → 其餘）
+    const insertOrder = ['classes', 'users', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
+    for (const t of insertOrder) {
+      for (const row of dump[t] || []) {
+        if (!eligible(t, row)) { skipped[t]++; continue; }
+        try {
+          if (t === 'classes') {
+            const cols = RESTORE_COLUMNS.classes.filter((c) => c !== 'id' && c !== 'class_id' && row[c] !== undefined && row[c] !== null);
+            const existing = await qOne(ctx.db, 'SELECT id FROM classes WHERE class_id = ?', [ctx.classId]);
+            if (existing) {
+              if (cols.length) await qRun(ctx.db, `UPDATE classes SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE class_id = ?`, [...cols.map((c) => row[c]), ctx.classId]);
+            } else {
+              const allCols = ['id', 'class_id', ...cols];
+              const vals = [row.id || uuid(), ctx.classId, ...cols.map((c) => row[c])];
+              await qRun(ctx.db, `INSERT INTO classes (${allCols.join(', ')}) VALUES (${allCols.map(() => '?').join(', ')})`, vals);
+            }
+            written[t]++;
+            continue;
+          }
+          const cols = RESTORE_COLUMNS[t].filter((c) => row[c] !== undefined && row[c] !== null);
+          const vals = cols.map((c) => row[c]);
+          // id 缺失時補一個；class_id 一律寫本班
+          if (!cols.includes('id')) { cols.unshift('id'); vals.unshift(row.id || uuid()); }
+          if (!cols.includes('class_id')) { cols.push('class_id'); vals.push(ctx.classId); }
+          else vals[cols.indexOf('class_id')] = ctx.classId;
+          if (t === 'users') {
+            // 備份裡本來就沒有密碼雜湊／salt；還原後一律為預設密碼且須重設
+            for (const c of ['password_hash', 'salt']) if (!cols.includes(c)) { cols.push(c); vals.push(c === 'salt' ? defaultSalt : defaultHash); }
+            if (!cols.includes('must_change_password')) { cols.push('must_change_password'); vals.push(1); }
+            else vals[cols.indexOf('must_change_password')] = 1;
+            if (!cols.includes('auth_version')) { cols.push('auth_version'); vals.push(0); }
+          }
+          if (t === 'verification_records') {
+            // 備份已剔除 code_hash／pin_hash（NOT NULL）；補隨機值，舊驗證碼還原後即不可用
+            for (const c of ['code_hash', 'pin_hash']) {
+              if (!cols.includes(c)) { cols.push(c); vals.push(crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '')); }
+            }
+          }
+          await qRun(ctx.db, `INSERT INTO ${t} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, vals);
+          written[t]++;
+        } catch (e) {
+          // 單筆寫入失敗（如缺必填欄位）只跳過該筆，不中斷整批還原
+          skipped[t]++;
+        }
+      }
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminRestoreBackup', 'class', ctx.classId, { restored: written, skipped });
+    return { ok: true, restored: written, skipped };
   },
   async adminAddChangelog(data, ctx) {
     const version = reqStr(data.version, 20);

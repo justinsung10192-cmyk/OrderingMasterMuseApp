@@ -29,11 +29,64 @@ async function callOpenAI(ctx, classId, base64, mimeType, prompt) {
 }
 const MENU_PROMPT = '辨識這張菜單照片，輸出 JSON：{"items":[{"name":"品項名","price":數字元,"dish":"","options":[{"name":"選項名","price":0,"required":false,"group":""}]}]}。只輸出 JSON，不要其他文字。價格抓不到時填 0。';
 
+// 行事曆分類（#57；舊系統 api/_actions/calendar.js CATEGORIES）
+const CALENDAR_CATEGORIES = new Set(['', '考試', '作業', '活動', '其他']);
+function reqCategory(v) {
+  const c = String(v ?? '').trim();
+  if (!CALENDAR_CATEGORIES.has(c)) throw appError('INVALID_INPUT', '行事曆分類不正確（限：考試、作業、活動、其他）。');
+  return c;
+}
+
+// 更新日誌自動抓 GitHub commits（#81）：模組層 5 分鐘快取，未認證 API 有速率限制，
+// 失敗（不可用／超時／非 2xx）時回空陣列、只用 DB 日誌，絕不讓整支 API 失敗。
+// 失敗結果也快取 5 分鐘，避免每次請求都重打 GitHub。
+let githubCommitsCache = { at: 0, commits: [] };
+async function fetchGithubCommits() {
+  const now = Date.now();
+  if (now - githubCommitsCache.at < 5 * 60 * 1000) return githubCommitsCache.commits;
+  try {
+    const res = await fetch('https://api.github.com/repos/justinsung10192-cmyk/OrderingMasterMuseApp/commits?per_page=20', {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ordering-master' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) { githubCommitsCache = { at: now, commits: [] }; return []; }    const commits = await res.json();
+    const list = (Array.isArray(commits) ? commits : []).map((c) => {
+      const msg = String(c?.commit?.message || '').trim();
+      const lines = msg.split('\n');
+      return {
+        version: String(c?.sha || '').slice(0, 7),
+        title: lines[0] || '',
+        body: lines.slice(1).join('\n').trim().slice(0, 300),
+        source: 'github',
+        createdAt: Date.parse(c?.commit?.author?.date || '') || 0,
+      };
+    }).filter((e) => e.title);
+    githubCommitsCache = { at: now, commits: list };
+    return list;
+  } catch {
+    githubCommitsCache = { at: now, commits: [] };
+    return [];
+  }
+}
+
 export const extraActions = {
   // ---- 更新日誌 / 推薦 / 請假 / 自訂欠費 ----
   async getChangelog(_data, ctx) {
     const rows = await qAll(ctx.db, 'SELECT * FROM changelog WHERE class_id = ? ORDER BY created_at DESC LIMIT 50', [ctx.classId]);
-    return { changelog: rows.map((r) => ({ version: r.version, title: r.title, body: r.body, source: r.source, createdAt: r.created_at })) };
+    const manual = rows.map((r) => ({ id: r.id, version: r.version, title: r.title, body: r.body, source: r.source || 'manual', createdAt: r.created_at }));
+    const git = await fetchGithubCommits();
+    // 合併、依時間倒序、去重（同一訊息＋同一日期只留一筆）
+    const seen = new Set();
+    const merged = [];
+    for (const e of [...manual, ...git]) {
+      const day = new Date(Number(e.createdAt) || 0).toISOString().slice(0, 10);
+      const key = `${e.title}||${day}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(e);
+    }
+    merged.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+    return { changelog: merged.slice(0, 50) };
   },
   async listLeave(_data, ctx) {
     const rows = await qAll(ctx.db, 'SELECT * FROM leave_requests WHERE class_id = ? AND user_id = ? ORDER BY leave_date DESC LIMIT 50', [ctx.classId, ctx.user.id]);
@@ -136,15 +189,16 @@ export const extraActions = {
   async calendarList(data, ctx) {
     const month = reqStr(data.month || taipeiDateString().slice(0, 7), 7);
     const rows = await qAll(ctx.db, 'SELECT * FROM calendar_events WHERE class_id = ? AND event_date LIKE ? ORDER BY event_date ASC', [ctx.classId, month + '%']);
-    return { events: rows.map((r) => ({ id: r.id, eventDate: r.event_date, title: r.title, description: r.description, category: '' })) };
+    return { events: rows.map((r) => ({ id: r.id, eventDate: r.event_date, title: r.title, description: r.description, category: r.category || '' })) };
   },
   async calendarCreate(data, ctx) {
     const date = reqStr(data.eventDate, 10);
     if (!isValidDateStr(date)) throw appError('INVALID_INPUT', '日期格式不正確。');
     const title = reqStr(data.title, 100);
     if (!title) throw appError('INVALID_INPUT', '請填寫標題。');
+    const category = reqCategory(data.category);
     const id = uuid();
-    await qRun(ctx.db, 'INSERT INTO calendar_events (id, class_id, event_date, title, description, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [id, ctx.classId, date, title, reqStr(data.description, 300), ctx.user.id, nowMs(), nowMs()]);
+    await qRun(ctx.db, 'INSERT INTO calendar_events (id, class_id, event_date, title, description, category, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [id, ctx.classId, date, title, reqStr(data.description, 300), category, ctx.user.id, nowMs(), nowMs()]);
     await qRun(ctx.db, 'INSERT INTO calendar_event_logs (id, class_id, event_id, action, actor_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [uuid(), ctx.classId, id, 'create', ctx.user.id, title, nowMs()]);
     return { ok: true, id };
   },
@@ -154,7 +208,9 @@ export const extraActions = {
     const title = reqStr(data.title, 100);
     const date = reqStr(data.eventDate, 10);
     if (!title || !isValidDateStr(date)) throw appError('INVALID_INPUT', '標題或日期不正確。');
-    await qRun(ctx.db, 'UPDATE calendar_events SET event_date = ?, title = ?, description = ?, updated_at = ? WHERE id = ?', [date, title, reqStr(data.description, 300), nowMs(), ev.id]);
+    // category 未傳時保留原值；有傳則驗證（只允許 ''、考試、作業、活動、其他）
+    const category = data.category === undefined ? ev.category || '' : reqCategory(data.category);
+    await qRun(ctx.db, 'UPDATE calendar_events SET event_date = ?, title = ?, description = ?, category = ?, updated_at = ? WHERE id = ?', [date, title, reqStr(data.description, 300), category, nowMs(), ev.id]);
     await qRun(ctx.db, 'INSERT INTO calendar_event_logs (id, class_id, event_id, action, actor_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [uuid(), ctx.classId, ev.id, 'update', ctx.user.id, title, nowMs()]);
     return { ok: true };
   },
