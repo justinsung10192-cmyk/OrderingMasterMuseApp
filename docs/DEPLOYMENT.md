@@ -53,7 +53,7 @@
 
 ### 已知限制
 
-- **PWA 圖示 PNG 未上線**：`frontend/icons/icon-192.png`／`icon-512.png` 是二進位檔，GitHub snapshot push 只接受 UTF-8 文字，無法推上 repo；線上 `/icons/*.png` 會 fallback 回 index.html（非致命，網站功能正常，僅 PWA 安裝圖示缺失）。`favicon.svg`（文字檔）已在 repo 內。後續可用 wrangler pages 直接上傳補上，或改由可推文字檔的方式提供圖示。
+- **PWA 圖示 PNG 未上線（已於 2026-12-11 晚間解決，見下方同步紀錄）**：圖示改以 base64 文字檔提交、Pages 建置指令解碼。
 
 ## 部署檢查清單（每次發版前核對）
 
@@ -63,6 +63,17 @@
 
 ## 未設定（需使用者提供或決定）
 
-- VAPID 金鑰：未設定，推播回 `not-configured`（提醒功能因此不會實際發送）
-- AI 金鑰（Gemini／OpenAI）：未設定，AI 菜單辨識會明確報錯
+- AI 金鑰（Gemini／OpenAI）：未設定（需使用者自行提供，見下方），AI 菜單辨識會明確報錯
 - Cloudflare WAF／Rate Limiting：測試報告建議上線前加，但未擅自開啟，請使用者決定
+
+## 金鑰設定＋功能複查同步（2026-12-11 晚間，100%）
+
+- GitHub：`6c540be1d36a7545f4250b5ab2a1548a875f692f`（38 個檔案；排除轉換備份、node_modules、.wrangler、圖示 PNG 二進位與任何金鑰）
+- Pages：自動部署 `388247c1`（commit `6c540be1`，production，success）。專案 build_config 新增 build_command：部署時把 `frontend/icons/icon-192.png.b64`／`icon-512.png.b64` 解碼為 PNG（GitHub snapshot push 只能推 UTF-8 文字、二進位圖示推不上 repo 的解法；root_dir 維持 `frontend`）。線上 `/icons/icon-192.png`（1563 bytes）與 `/icons/icon-512.png`（4552 bytes）皆回 200 `image/png`，尺寸正確。`sw.js` 快取名稱 `ordering-master-v2` → `ordering-master-v3`。
+- Worker：重新部署（plain_text 綁定 APP_NAME／TIMEZONE／ALLOWED_ORIGINS＋D1，`keep_bindings: ["secret_text"]`）；Cron `0 * * * *` 確認仍在。部署後設定 VAPID secrets（`VAPID_PUBLIC_KEY`／`VAPID_PRIVATE_KEY`／`VAPID_SUBJECT`，Worker 版本 8，ID `19691909-c9b4-4604-b478-10a41463b4cb`）：金鑰對在 Cloudflare 沙箱內產生並直接寫入 secrets，私鑰不落地本機、不進 GitHub、無備份——換金鑰所有人須重新訂閱推播。公鑰 `BLOZEf4lNyrBhHYzUtcDWMgg6LztGUtyPw-NFhJwWLmHDYG8JxHrsrXGI04yH2cchlOGjPovMZ4F4gtk92dOnhk`。
+- 推播加密：`worker/src/push.js` 由舊 aesgcm 草案重寫為 RFC 8291 aes128gcm，`scripts/test-push.mjs` 8/8（附錄 A 向量 byte-exact）。JWT `sub` 讀 `env.VAPID_SUBJECT`（預設 `mailto:justinsung1019.2@gmail.com`）。
+- 功能複查：獨立複查發現 20 項「已涵蓋」實際為部分涵蓋（前後端參數／欄位對不上等），全數修復，詳見 `docs/PARITY_AUDIT.md` 文末複查紀錄。修復後 85 已涵蓋／1 部分（#22 輪詢刻意決策）／0 缺失／4 待金鑰（AI）／1 排除 RFID。
+- AI 路徑修復：統一 `callAI()`（Gemini 優先／OpenAI 備援、DB 或環境變數金鑰、provider 與 OpenAI 模型設定）、爬蟲權限與大檔 base64、逾時／大小／mime 限制與錯誤分類。AI 金鑰仍需使用者提供：Google AI Studio 申請 Gemini 金鑰後，登入管理員帳號 → 管理 → 設定 → AI 辨識設定貼上即可，不需把金鑰傳給 Muse。
+- 本機測試：test-push 8/8、validate 108/108、validate-parity 56/56、load 通過（20 併發下單僅 1 成功、錢包只扣一次）、security 46/46。
+- 線上驗證：health ok；`getPublicConfig`（Origin pages.dev）回正確 ACAO、`vapidPublicKey` 非空、`pushConfigured: true`；惡意來源無 ACAO；座號 01 以預設密碼登入成功且 `mustChangePassword=true`（未完成首次設定、未改帳號資料）；正式 D1 部署前後一致（37 帳號、36 待首次設定、班級「三年甲班」、訂單 0）；線上 app.js／styles.css 與本機 md5 一致；圖示 200 PNG。瀏覽器實際渲染與裝置推播訂閱待實測。
+- Worker 上傳注意：bundle 過大時 `--arguments-json` 會超過參數長度上限；本次以 gzip+base64 內嵌、在沙箱內解壓後上傳。
