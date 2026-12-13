@@ -101,4 +101,7 @@ assert(app.includes('我知道這是未來週') && app.includes('expectedCents')
 assert(!app.includes("prompt('週別（例如"), '週結算不可再用 prompt 直接執行');
 assert(core.includes('SETTLE_CONFIRM_REQUIRED') && core.includes('SETTLE_FUTURE_CONFIRM_REQUIRED'), '後端須強制週結算確認');
 
+assert(app.includes('loadScheduleProgressive') && app.includes("part: 'core'") && app.includes("part: 'extras'"), '排程須漸進載入 core/extras');
+assert(app.includes('scheduleLoading') && app.includes('載入場次中'), '排程點擊須立即切頁顯示骨架');
+
 console.log('test-session-settings: PASS');

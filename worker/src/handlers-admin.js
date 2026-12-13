@@ -424,19 +424,24 @@ export const adminActions = {
   async adminGetWeekSchedule(data, ctx) {
     const week = requireWeek(data.weekLabel, nextWeekLabel());
     const today = taipeiDateString();
+    // 漸進載入：part=core 先回場次/店家/放假基本資料；part=extras 後補空菜單/訂單數/固定店家。
+    // 不帶 part 維持完整回傳（相容既有呼叫與測試）。
+    const part = data.part === 'core' || data.part === 'extras' ? data.part : 'full';
+    const needCore = part !== 'extras';
+    const needExtras = part !== 'core';
     const [sessions, stores, holidays, recurring, menuCounts, orderCounts] = await Promise.all([
-      qAll(ctx.db, `SELECT * FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0
-        ORDER BY order_date ASC, cutoff_at ASC, created_at ASC`, [ctx.classId, week.startDate, week.endDate]),
+      needCore || needExtras ? qAll(ctx.db, `SELECT * FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0
+        ORDER BY order_date ASC, cutoff_at ASC, created_at ASC`, [ctx.classId, week.startDate, week.endDate]) : [],
       qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ? ORDER BY sort_order ASC, name ASC', [ctx.classId]),
-      qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date <= ?', [ctx.classId, week.startDate, week.endDate]),
-      qAll(ctx.db, 'SELECT * FROM recurring_menu WHERE class_id = ? AND is_active = 1', [ctx.classId]),
-      qAll(ctx.db, `SELECT store_id, menu_date, COUNT(*) AS c FROM menu_items
+      needCore ? qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date <= ?', [ctx.classId, week.startDate, week.endDate]) : [],
+      needExtras ? qAll(ctx.db, 'SELECT * FROM recurring_menu WHERE class_id = ? AND is_active = 1', [ctx.classId]) : [],
+      needExtras ? qAll(ctx.db, `SELECT store_id, menu_date, COUNT(*) AS c FROM menu_items
         WHERE class_id = ? AND is_deleted = 0 AND is_active = 1 AND (menu_date = '1970-01-01' OR (menu_date >= ? AND menu_date <= ?))
-        GROUP BY store_id, menu_date`, [ctx.classId, week.startDate, week.endDate]),
-      qAll(ctx.db, `SELECT o.session_id, COUNT(*) AS c, COALESCE(SUM(o.total_cents),0) AS total_cents
+        GROUP BY store_id, menu_date`, [ctx.classId, week.startDate, week.endDate]) : [],
+      needExtras ? qAll(ctx.db, `SELECT o.session_id, COUNT(*) AS c, COALESCE(SUM(o.total_cents),0) AS total_cents
         FROM orders o JOIN sessions s ON s.id = o.session_id
         WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND s.is_deleted = 0 AND o.is_deleted = 0
-        GROUP BY o.session_id`, [ctx.classId, week.startDate, week.endDate]),
+        GROUP BY o.session_id`, [ctx.classId, week.startDate, week.endDate]) : [],
     ]);
     const storeById = new Map(stores.map((s) => [s.id, s]));
     const holidaySet = new Set(holidays.map((h) => h.holiday_date));
@@ -449,9 +454,9 @@ export const adminActions = {
     const orderBySession = new Map(orderCounts.map((r) => [r.session_id, { orderCount: Number(r.c || 0), orderTotal: money(r.total_cents) }]));
     const sessionRows = sessions.map((sess) => {
       const store = storeById.get(sess.store_id);
-      const menuCount = menuCountOf(sess.store_id, sess.order_date);
+      const menuCount = needExtras ? menuCountOf(sess.store_id, sess.order_date) : null;
       const st = sessionStatus(sess, { menuCount, isHoliday: holidaySet.has(sess.order_date) });
-      const ord = orderBySession.get(sess.id) || { orderCount: 0, orderTotal: 0 };
+      const ord = needExtras ? (orderBySession.get(sess.id) || { orderCount: 0, orderTotal: 0 }) : { orderCount: null, orderTotal: null };
       return {
         sessionId: sess.id, storeId: sess.store_id, storeName: store?.name || '未命名店家',
         storeIsActive: Boolean(store?.is_active), storeIsDeleted: Boolean(store?.is_deleted),
@@ -469,30 +474,41 @@ export const adminActions = {
       draft: sessionRows.filter((x) => x.status === 'draft').length,
       cutoff: sessionRows.filter((x) => x.status === 'cutoff').length,
       closed: sessionRows.filter((x) => x.status === 'closed').length,
-      emptyMenu: sessionRows.filter((x) => !x.hasMenu).length,
+      emptyMenu: needExtras ? sessionRows.filter((x) => !x.hasMenu).length : null,
       holidaySessions: sessionRows.filter((x) => x.isHoliday).length,
-      orders: sessionRows.reduce((n, x) => n + x.orderCount, 0),
+      orders: needExtras ? sessionRows.reduce((n, x) => n + x.orderCount, 0) : null,
     };
     const currentLabel = currentWeekLabel(), nextLabel = nextWeekLabel();
     const friendlyPrefix = week.weekLabel === currentLabel ? '本週' : week.weekLabel === nextLabel ? '下週' : '';
+    const storeRows = stores.filter((x) => !x.is_deleted).map((x) => ({
+      storeId: x.id, name: x.name, isActive: Boolean(x.is_active), isDeleted: false,
+      generalMenuCount: needExtras ? (generalCount.get(x.id) || 0) : null,
+      dailyMenuCounts: needExtras ? Object.fromEntries(week.dates.map((d) => [d, dailyCount.get(`${x.id}:${d}`) || 0])) : null,
+      menuCountsByDate: needExtras ? Object.fromEntries(week.dates.map((d) => [d, menuCountOf(x.id, d)])) : null,
+    }));
+    const recurringRows = recurring.filter((r) => !storeById.get(r.store_id)?.is_deleted).map((r) => ({
+      storeId: r.store_id, storeName: storeById.get(r.store_id)?.name || '未命名店家', cutoffTime: r.cutoff_time,
+      storeIsActive: Boolean(storeById.get(r.store_id)?.is_active), generalMenuCount: generalCount.get(r.store_id) || 0,
+    }));
+    if (part === 'extras') {
+      return {
+        weekLabel: week.weekLabel, part,
+        sessionExtras: sessionRows.map((x) => ({ sessionId: x.sessionId, menuCount: x.menuCount, hasMenu: x.hasMenu, orderCount: x.orderCount, orderTotal: x.orderTotal })),
+        stores: storeRows, recurring: recurringRows,
+        summaryPatch: { emptyMenu: summary.emptyMenu, orders: summary.orders },
+      };
+    }
     return {
-      weekLabel: week.weekLabel, requestedWeekLabel: week.requestedWeekLabel,
+      weekLabel: week.weekLabel, requestedWeekLabel: week.requestedWeekLabel, part,
+      partial: part === 'core',
       currentWeekLabel: currentLabel, nextWeekLabel: nextLabel, today,
       dates: week.dates, startDate: week.startDate, endDate: week.endDate,
       dateRangeLabel: `${week.startDate.slice(5).replace('-', '/')}–${week.endDate.slice(5).replace('-', '/')}`,
       friendlyLabel: `${friendlyPrefix ? friendlyPrefix + ' ' : ''}${week.startDate.slice(5).replace('-', '/')}–${week.endDate.slice(5).replace('-', '/')}`,
       summary,
-      stores: stores.filter((x) => !x.is_deleted).map((x) => ({
-        storeId: x.id, name: x.name, isActive: Boolean(x.is_active), isDeleted: false,
-        generalMenuCount: generalCount.get(x.id) || 0,
-        dailyMenuCounts: Object.fromEntries(week.dates.map((d) => [d, dailyCount.get(`${x.id}:${d}`) || 0])),
-        menuCountsByDate: Object.fromEntries(week.dates.map((d) => [d, menuCountOf(x.id, d)])),
-      })),
+      stores: storeRows,
       holidayDates: [...holidaySet],
-      recurring: recurring.filter((r) => !storeById.get(r.store_id)?.is_deleted).map((r) => ({
-        storeId: r.store_id, storeName: storeById.get(r.store_id)?.name || '未命名店家', cutoffTime: r.cutoff_time,
-        storeIsActive: Boolean(storeById.get(r.store_id)?.is_active), generalMenuCount: generalCount.get(r.store_id) || 0,
-      })),
+      recurring: part === 'core' ? null : recurringRows,
       sessions: sessionRows,
     };
   },

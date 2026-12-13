@@ -29,7 +29,7 @@ const state = {
   config: null, sessionDetail: null, selections: {}, note: '',
   wallet: null, votes: null, calendar: null, changelog: [],
   menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(), orderFilter: 'all', userSearch: '', scheduleOpenDates: new Set(), dailyOpenDates: new Set(),
-  admin: { dashboard: null, schedule: null, catalog: null, users: null, settings: null, leaves: null },
+  admin: { dashboard: null, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0 },
   verify: null, scanner: null, qrTimer: null,
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
@@ -729,7 +729,8 @@ function openSessionModal(session = null, presetDate = '') {
   const storeLabel = (st) => {
     const bits = [];
     if (!st.isActive) bits.push('停用');
-    if (st.generalMenuCount) bits.push(`一般菜單 ${st.generalMenuCount} 項`);
+    if (st.generalMenuCount == null) bits.push('菜單數載入中');
+    else if (st.generalMenuCount) bits.push(`一般菜單 ${st.generalMenuCount} 項`);
     else bits.push('每日菜單／無一般菜單');
     return `${st.name}（${bits.join(' · ')}）`;
   };
@@ -756,7 +757,7 @@ function openSessionModal(session = null, presetDate = '') {
     if (store && isRealDateStr(date)) {
       const known = store.menuCountsByDate?.[date];
       if (known === 0) warnings.push(`「${store.name}」在 ${date} 沒有可用品項，學生點入會看到空菜單。請先到「每日菜單」補品項，或改選有菜單的店家／日期。`);
-      else if (known === undefined && !store.generalMenuCount) warnings.push(`「${store.name}」沒有一般菜單，請確認 ${date} 已設定每日菜單，否則學生會看到空菜單。`);
+      else if (known === undefined && store.generalMenuCount === 0) warnings.push(`「${store.name}」沒有一般菜單，請確認 ${date} 已設定每日菜單，否則學生會看到空菜單。`);
     }
     if ((state.admin.schedule?.holidayDates || []).includes(date)) warnings.push(`${date} 已標記放假；場次不會自動關閉。`);
     const duplicate = (state.admin.schedule?.sessions || []).find((x) => x.storeId === store?.storeId && x.orderDate === date && x.sessionId !== session?.sessionId);
@@ -964,11 +965,53 @@ function openItemEditor(item, storeId) {
 }
 
 /* ---------- 管理後台 ---------- */
-async function loadAdminTab(tab) {
+function mergeScheduleExtras(core, extras) {
+  const byId = new Map((extras.sessionExtras || []).map((x) => [x.sessionId, x]));
+  const sessions = (core.sessions || []).map((x) => ({ ...x, ...(byId.get(x.sessionId) || {}) }));
+  return { ...core, partial: false, sessions, stores: extras.stores || core.stores,
+    recurring: extras.recurring || [],
+    summary: { ...(core.summary || {}), ...(extras.summaryPatch || {}) } };
+}
+async function loadScheduleProgressive() {
+  const seq = ++state.admin.scheduleSeq;
+  const weekLabel = state.admin.scheduleWeek || shiftWeekLabel(weekLabelOf(taipeiToday()), 1);
+  state.admin.scheduleWeek = weekLabel;
+  const cached = state.admin.scheduleCache[weekLabel];
+  if (cached) { state.admin.schedule = cached; }
+  state.admin.scheduleLoading = true;
+  if (state.view === 'admin' && state.adminTab === 'schedule') render();
+  try {
+    const core = await api('adminGetWeekSchedule', { weekLabel, part: 'core' });
+    if (seq !== state.admin.scheduleSeq) return;
+    // 若有快取，先把舊的空菜單/訂單數貼回，避免閃爍；extras 回來再更新。
+    state.admin.schedule = cached && cached.weekLabel === core.weekLabel
+      ? mergeScheduleExtras(core, { sessionExtras: (cached.sessions || []).map((x) => ({ sessionId: x.sessionId, menuCount: x.menuCount, hasMenu: x.hasMenu, orderCount: x.orderCount, orderTotal: x.orderTotal })),
+          stores: cached.stores, recurring: cached.recurring, summaryPatch: { emptyMenu: cached.summary?.emptyMenu, orders: cached.summary?.orders } })
+      : core;
+    state.admin.scheduleLoading = false;
+    if (state.view === 'admin' && state.adminTab === 'schedule') render();
+    const extras = await api('adminGetWeekSchedule', { weekLabel: core.weekLabel, part: 'extras' });
+    if (seq !== state.admin.scheduleSeq) return;
+    const full = mergeScheduleExtras(core, extras);
+    state.admin.schedule = full;
+    state.admin.scheduleCache[core.weekLabel] = full;
+    if (state.view === 'admin' && state.adminTab === 'schedule') render();
+  } catch (e) {
+    if (seq !== state.admin.scheduleSeq) return;
+    state.admin.scheduleLoading = false;
+    toast(e.message);
+    if (state.view === 'admin' && state.adminTab === 'schedule') render();
+  }
+}
+async function loadAdminTab(tab, opts = {}) {
   state.adminTab = tab;
   try {
     if (tab === 'dashboard') { state.admin.dashboard = await api('adminGetDashboard'); state.admin.overdue = await api('adminGetOverdueList').catch(() => ({ overdue: [] })); }
-    else if (tab === 'schedule') state.admin.schedule = await api('adminGetWeekSchedule', state.admin.scheduleWeek ? { weekLabel: state.admin.scheduleWeek } : {});
+    else if (tab === 'schedule') {
+      if (opts.progressive) { await loadScheduleProgressive(); return; }
+      state.admin.schedule = await api('adminGetWeekSchedule', state.admin.scheduleWeek ? { weekLabel: state.admin.scheduleWeek } : {});
+      if (state.admin.schedule?.weekLabel) state.admin.scheduleCache[state.admin.schedule.weekLabel] = state.admin.schedule;
+    }
     else if (tab === 'menu') state.admin.catalog = await api('adminCatalog');
     else if (tab === 'users') state.admin.users = await api('adminListUsers');
     else if (tab === 'verify') state.admin.verify = null;
@@ -1007,6 +1050,17 @@ function renderAdmin() {
       <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>今日訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(d.orders || []).slice(0, 30).map((o) => `<p class="small">${esc(o.seatNo)} ${esc(o.studentName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · ${esc(o.pickupStatus)} <button class="btn danger btn-inline" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消</button></p>`).join('') || '<p class="muted">今日尚無訂單。</p>'}</details></div>
       <details class="card compact-details scroll-anchor" id="dashboard-backup"><summary>備份</summary><p class="muted">匯出會分頁下載完整資料（每頁 500 筆），不截斷；密碼雜湊、PIN／QR 雜湊、AI 金鑰已剔除。</p><button class="btn secondary" data-action="export-backup">下載備份（JSON）</button>
       <p class="muted" style="margin-top:8px">還原備份請用離線遷移工具先驗證再匯入；線上還原需在設定頁的「還原備份」區上傳備份檔並輸入確認碼。</p></details>`;
+  } else if (t === 'schedule' && (!state.admin.schedule || (state.admin.scheduleLoading && state.admin.schedule.weekLabel !== state.admin.scheduleWeek))) {
+    const wk = state.admin.scheduleWeek || shiftWeekLabel(weekLabelOf(taipeiToday()), 1);
+    const dates = weekDates(wk);
+    body = toolbar('排程常用操作', `
+      <button class="btn" data-action="add-session" data-date="">＋ 新增場次</button>
+      <button class="btn secondary" data-action="schedule-prev-week">‹ 上一週</button>
+      <button class="btn secondary" data-action="schedule-this-week">本週</button>
+      <button class="btn secondary" data-action="schedule-next-week">下一週 ›</button>`) +
+    `<div class="card compact-card"><h2>週排程：${esc(wk)}</h2><p class="muted">載入場次中…</p>
+      ${dates.map((d) => `<details class="schedule-day"><summary><span><b>${esc(d)}（${esc(weekdayName(d))}）</b></span><span class="muted">載入中</span></summary><p class="muted">載入中…</p></details>`).join('')}
+    </div>`;
   } else if (t === 'schedule' && state.admin.schedule) {
     const s = state.admin.schedule;
     const hol = new Set(s.holidayDates || []);
@@ -1028,17 +1082,17 @@ function renderAdmin() {
       <button class="btn secondary" data-action="admin-tab-jump" data-tab="daily">每日菜單</button>
       <button class="btn secondary" data-action="jump" data-target="recurring-card">固定店家</button>`) +
     `<div class="card compact-card"><h2>週排程：${esc(s.friendlyLabel || s.weekLabel)} <span class="muted">（${esc(s.weekLabel)}）</span></h2>
-      <p class="muted">共 ${esc(summary.total ?? (s.sessions || []).length)} 場 · 開放 ${esc(summary.open ?? 0)} · 草稿 ${esc(summary.draft ?? 0)} · 已截止 ${esc(summary.cutoff ?? 0)} · 已關閉 ${esc(summary.closed ?? 0)} · 空菜單 ${esc(summary.emptyMenu ?? 0)} · 訂單 ${esc(summary.orders ?? 0)} 筆。預設先看下週；新增後會自動切到該場次所在週。</p>
+      <p class="muted">共 ${esc(summary.total ?? (s.sessions || []).length)} 場 · 開放 ${esc(summary.open ?? 0)} · 草稿 ${esc(summary.draft ?? 0)} · 已截止 ${esc(summary.cutoff ?? 0)} · 已關閉 ${esc(summary.closed ?? 0)} · 空菜單 ${summary.emptyMenu == null ? '…' : esc(summary.emptyMenu)} · 訂單 ${summary.orders == null ? '…' : esc(summary.orders)} 筆。${s.partial ? '（空菜單／訂單數載入中）' : ''}預設先看下週；新增後會自動切到該場次所在週。</p>
       ${summary.emptyMenu ? `<p class="status-pill warn">這一週有 ${esc(summary.emptyMenu)} 場沒有可用品項，學生點入會看到空菜單。請到「每日菜單」補品項，或編輯／關閉該場次。</p>` : ''}
       ${dates.map((d) => {
         const rows = byDate.get(d) || [];
         const isToday = d === (s.today || taipeiToday());
-        const openDay = isToday || rows.some((x) => x.status === 'open' || !x.hasMenu || x.isHoliday) || d >= (s.today || taipeiToday());
+        const openDay = isToday || rows.some((x) => x.status === 'open' || x.hasMenu === false || x.isHoliday) || d >= (s.today || taipeiToday());
         return `<details class="schedule-day" ${openDay ? 'open' : ''}>
           <summary><span><b>${esc(d)}（${esc(weekdayName(d))}）</b>${isToday ? ' <span class="badge">今天</span>' : ''}${hol.has(d) ? ' <span class="badge bad">放假</span>' : ''}</span><span class="muted">${esc(rows.length)} 場</span></summary>
-          ${rows.map((x) => `<div class="session-row ${!x.hasMenu ? 'is-empty-menu' : ''}">
-            <div class="session-row-main"><b>${esc(x.storeName)}</b> ${statusBadge(x)}${!x.hasMenu ? ' <span class="badge bad">空菜單</span>' : ''}${x.isHoliday ? ' <span class="badge bad">放假日</span>' : ''}${x.storeIsActive === false ? ' <span class="badge bad">店家停用</span>' : ''}
-              <div class="small">截止 ${esc(formatTaipeiHHmm(x.cutoffTime))} · 品項 ${esc(x.menuCount ?? 0)} · 訂單 ${esc(x.orderCount ?? 0)} 筆${x.isTreat ? ` · 請客（每人上限 ${money(x.treatCap)}，已折抵 ${money(x.treatUsed)}）` : ''}</div>
+          ${rows.map((x) => `<div class="session-row ${x.hasMenu === false ? 'is-empty-menu' : ''}">
+            <div class="session-row-main"><b>${esc(x.storeName)}</b> ${statusBadge(x)}${x.hasMenu === false ? ' <span class="badge bad">空菜單</span>' : ''}${x.isHoliday ? ' <span class="badge bad">放假日</span>' : ''}${x.storeIsActive === false ? ' <span class="badge bad">店家停用</span>' : ''}
+              <div class="small">截止 ${esc(formatTaipeiHHmm(x.cutoffTime))} · 品項 ${x.menuCount == null ? '載入中' : esc(x.menuCount)} · 訂單 ${x.orderCount == null ? '載入中' : esc(x.orderCount) + ' 筆'}${x.isTreat ? ` · 請客（每人上限 ${money(x.treatCap)}，已折抵 ${money(x.treatUsed)}）` : ''}</div>
             </div>
             <div class="session-row-actions">
               <button class="btn secondary btn-inline" data-action="edit-session" data-id="${esc(x.sessionId)}">編輯</button>
@@ -1053,8 +1107,8 @@ function renderAdmin() {
     </div>
     <details class="card compact-details scroll-anchor" id="recurring-card" open><summary>每日固定店家</summary>
       <p class="muted">設定後自動產生未來 14 天場次，包含週末、放假除外、已過截止不產生，每小時自動補展開。若店家靠每日菜單，請確認週末／假日前後已有品項，否則會出現空菜單場次。</p>
-      ${(s.recurring || []).map((r) => `<p>${esc(r.storeName)} · 每天截止 ${esc(r.cutoffTime)}${r.storeIsActive === false ? ' · <span class="badge bad">店家停用</span>' : ''}${!r.generalMenuCount ? ' · 每日菜單店' : ` · 一般菜單 ${esc(r.generalMenuCount)} 項`} <button class="btn danger btn-inline" data-action="recurring-off" data-store="${esc(r.storeId)}">停用</button></p>`).join('') || '<p class="muted">目前沒有固定店家。</p>'}
-      <div class="row"><select id="rec-store" class="field" style="flex:2;margin:0">${(s.stores || []).map((st) => `<option value="${esc(st.storeId)}">${esc(st.name)}${st.isActive ? '' : '（停用）'}${st.generalMenuCount ? ` · 一般菜單 ${esc(st.generalMenuCount)} 項` : ' · 每日菜單／無一般菜單'}</option>`).join('')}</select>
+      ${s.recurring == null ? '<p class="muted">固定店家載入中…</p>' : ((s.recurring || []).map((r) => `<p>${esc(r.storeName)} · 每天截止 ${esc(r.cutoffTime)}${r.storeIsActive === false ? ' · <span class="badge bad">店家停用</span>' : ''}${!r.generalMenuCount ? ' · 每日菜單店' : ` · 一般菜單 ${esc(r.generalMenuCount)} 項`} <button class="btn danger btn-inline" data-action="recurring-off" data-store="${esc(r.storeId)}">停用</button></p>`).join('') || '<p class="muted">目前沒有固定店家。</p>')}
+      <div class="row"><select id="rec-store" class="field" style="flex:2;margin:0">${(s.stores || []).map((st) => `<option value="${esc(st.storeId)}">${esc(st.name)}${st.isActive ? '' : '（停用）'}${st.generalMenuCount == null ? ' · 菜單數載入中' : st.generalMenuCount ? ` · 一般菜單 ${esc(st.generalMenuCount)} 項` : ' · 每日菜單／無一般菜單'}</option>`).join('')}</select>
       <input id="rec-cutoff" type="time" class="field" value="10:00" style="flex:1;margin:0" placeholder="HH:mm">
       <button class="btn" data-action="recurring-set">設為固定店家</button></div>
       <button class="btn danger" data-action="recurring-clear" style="margin-top:8px">取消全部固定店家（未來場次退款刪除）</button></details>`;
@@ -1351,7 +1405,7 @@ document.addEventListener('click', async (e) => {
   const viewBtn = e.target.closest('[data-view]');
   if (viewBtn) { navigate(viewBtn.dataset.view); return; }
   const tabBtn = e.target.closest('[data-admin-tab]');
-  if (tabBtn) { await loadAdminTab(tabBtn.dataset.adminTab); render(); return; }
+  if (tabBtn) { state.adminTab = tabBtn.dataset.adminTab; render(); await loadAdminTab(tabBtn.dataset.adminTab, { progressive: tabBtn.dataset.adminTab === 'schedule' }); render(); return; }
   const sessionBtn = e.target.closest('[data-session]');
   if (sessionBtn) { try { await openSession(sessionBtn.dataset.session); } catch (err) { toast(err.message); } return; }
   const voteBtn = e.target.closest('[data-vote]');
@@ -1388,7 +1442,7 @@ document.addEventListener('click', async (e) => {
     }
     else if (a === 'menu-clear-search') { state.menuSearch = ''; state.menuSearchClosed.clear(); render(); const el = $('#menu-search'); if (el) el.focus(); }
     else if (a === 'jump') { const el = document.getElementById(act.dataset.target); if (el) { if (el.tagName === 'DETAILS') el.open = true; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); const focusable = el.querySelector?.('input,select,textarea,button'); if (focusable && ['INPUT','SELECT','TEXTAREA'].includes(focusable.tagName)) setTimeout(() => focusable.focus({ preventScroll: true }), 350); } }
-    else if (a === 'admin-tab-jump') { await loadAdminTab(act.dataset.tab); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+    else if (a === 'admin-tab-jump') { state.adminTab = act.dataset.tab; render(); await loadAdminTab(act.dataset.tab, { progressive: act.dataset.tab === 'schedule' }); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
     else if (a === 'order-filter') { state.orderFilter = act.dataset.filter || 'all'; render(); }
     else if (a === 'user-clear-search') { state.userSearch = ''; render(); const el = $('#user-search'); if (el) el.focus(); }
     else if (a === 'daily-add-item') { if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog'); openDailyItemModal(act.dataset.date || ''); }
@@ -1445,10 +1499,12 @@ document.addEventListener('click', async (e) => {
     else if (a === 'schedule-prev-week' || a === 'schedule-next-week' || a === 'schedule-this-week') {
       const cur = state.admin.schedule?.weekLabel || weekLabelOf(taipeiToday());
       state.admin.scheduleWeek = a === 'schedule-this-week' ? weekLabelOf(taipeiToday()) : shiftWeekLabel(cur, a === 'schedule-next-week' ? 1 : -1);
-      await loadAdminTab('schedule'); render(); window.scrollTo({ top: 0, behavior: 'smooth' });
+      render(); window.scrollTo({ top: 0, behavior: 'smooth' });
+      await loadAdminTab('schedule', { progressive: true }); render();
     }
     else if (a === 'publish-week') {
       const sched = state.admin.schedule || {};
+      if (sched.partial) { toast('空菜單資訊載入中，請稍候再公布。'); return; }
       const summary = sched.summary || {};
       if (!summary.draft) { toast('這一週目前沒有可公布的草稿場次。'); return; }
       const emptyDrafts = (sched.sessions || []).filter((x) => x.status === 'draft' && !x.hasMenu).length;

@@ -101,5 +101,5 @@
 - `adminSaveSession`：同店同日重複需 `allowDuplicate=true`，否則 `DUPLICATE_SESSION`；已有訂單且改店家／日期／請客需 `confirmExistingOrders=true`，否則 `CONFIRM_REQUIRED`；回傳 `menuCount`、`isHoliday`、`warnings`、`orderCount`。
 - `adminPublishWeek`：只公布今天起草稿；空菜單需 `confirmEmptyMenu=true`；回傳 published／skipped／push 統計。
 - `adminReopenSession`：重新開放已關閉場次；截止已過需 `confirmPastCutoff=true`。
-- `adminGetWeekSchedule`：回傳 dates、friendlyLabel、summary，場次含 status／menuCount／orderCount／isHoliday；店家含一般／每日菜單數。
+- `adminGetWeekSchedule`：回傳 dates、friendlyLabel、summary，場次含 status／menuCount／orderCount／isHoliday；店家含一般／每日菜單數。漸進載入可帶 `part=core`（先回場次／店家／放假，menuCount／orderCount 為 null、partial=true）再帶 `part=extras`（後補 sessionExtras 空菜單／訂單數、店家菜單數、固定店家、summaryPatch）；不帶 part 為完整回傳。
 - 每日菜單：`adminImportMonthlyMenu` 與廠商 entries 匯入會建立草稿場次；`adminGetDailyMenus` 回傳 days 分組與空菜單場次數。
