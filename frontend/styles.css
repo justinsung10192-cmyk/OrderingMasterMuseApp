@@ -224,3 +224,21 @@ details.week summary{font-size:16px}
  *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
  button:active{transform:none}
 }
+
+/* Admin menu accordion + search */
+.menu-search-row{display:flex;gap:10px;align-items:stretch;margin:12px 0 10px}
+.menu-search{flex:1;min-height:54px;margin:0;font-size:16px}
+.menu-tools{margin-bottom:12px}
+.menu-store{border:1px solid var(--line);border-radius:18px;background:#fff;margin-bottom:10px;overflow:hidden}
+.menu-store-head{width:100%;min-height:60px;display:flex;align-items:center;gap:10px;text-align:left;border:0;background:linear-gradient(160deg,#fff,#f4f8f2);padding:12px 16px;font-size:16px}
+.menu-store-name{font-weight:900;flex:1;min-width:0;overflow-wrap:anywhere}
+.menu-store-meta{color:var(--muted);font-size:13.5px;white-space:nowrap}
+.menu-chevron{font-weight:800;color:var(--accent);white-space:nowrap;min-width:64px;text-align:right}
+.menu-store-body{padding:6px 14px 16px;border-top:1px solid var(--line)}
+.menu-item{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 0;border-bottom:1px solid var(--line)}
+.menu-item-main{flex:1 1 180px;min-width:0;overflow-wrap:anywhere}
+.menu-item-actions{display:flex;flex-wrap:wrap;gap:8px}
+.menu-add-row{margin-top:14px}
+.menu-add-row .field{flex:1 1 130px;margin:0}
+.empty-state{text-align:center;padding:28px 16px;border:1.5px dashed #c3d2c7;border-radius:18px;background:#fff}
+@media (max-width:480px){.menu-store-meta{white-space:normal;text-align:right}.menu-item-actions .btn{flex:1}}

@@ -155,3 +155,4 @@
 - 整體介面改版：溫暖米白背景、深綠品牌色、綠／橘／黃點綴、較大圓角與陰影；登入、Header、公布欄、場次、投票、錢包、行事曆、設定、管理後台、彈窗、表格、toast 一致化。按鈕全面放大：一般 ≥50px、重要 CTA 56px、底部導覽 68px＋safe-area、管理分頁籤與數量 +/− ≥48px、輸入框 52px／16px；移除 26–36px 小按鈕 inline style。
 - 裝置適配：viewport-fit=cover、safe-area inset、100dvh/100svh、iOS PWA meta 與 apple-touch-icon、manifest id/scope/orientation any/maskable 圖示；小手機、一般手機、平板、桌面與橫式版面規則；prefers-reduced-motion。
 - sw.js 快取 `ordering-master-v5` → `v6`。Worker／schema 未改，不重部署 Worker。
+- 管理頁菜單改為可收合店家區塊＋即時搜尋（2026-12-13 追加）：預設全部收合、收合時不渲染品項 DOM、全部展開／收合、搜尋店名／品項／菜色／選項（自動展開符合店家、店名符合顯示全部品項、結果統計與空狀態、清除後保留原展開狀態、搜尋顯示上限 300 並提示縮小關鍵字）；sw.js 快取 v6 → v7。

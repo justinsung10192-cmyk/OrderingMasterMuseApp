@@ -23,6 +23,7 @@ const state = {
   user: null, boot: null, view: 'order', adminTab: 'dashboard',
   config: null, sessionDetail: null, selections: {}, note: '',
   wallet: null, votes: null, calendar: null, changelog: [],
+  menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(),
   admin: { dashboard: null, schedule: null, catalog: null, users: null, settings: null, leaves: null },
   verify: null, scanner: null, qrTimer: null,
 };
@@ -632,17 +633,58 @@ function renderAdmin() {
   } else if (t === 'menu' && state.admin.catalog) {
     const c = state.admin.catalog;
     const items = c.items || c.menuItems || [];
+    const byStore = new Map();
+    for (const m of items) { if (!byStore.has(m.storeId)) byStore.set(m.storeId, []); byStore.get(m.storeId).push(m); }
+    const q = (state.menuSearch || '').trim().toLowerCase();
+    const itemMatch = (m) => !q || [m.name, m.dish, ...(m.options || []).map((o) => o.name)].some((x) => String(x || '').toLowerCase().includes(q));
+    let matchStores = 0, matchItems = 0, rendered = 0;
+    const CAP = q ? 300 : Infinity;
+    const storeBlocks = (c.stores || []).map((st) => {
+      const all = byStore.get(st.storeId) || [];
+      const inactive = all.filter((m) => !m.isActive).length;
+      const storeHit = q && String(st.name || '').toLowerCase().includes(q);
+      const shown = q ? (storeHit ? all : all.filter(itemMatch)) : all;
+      if (q && !shown.length) return '';
+      if (q) { matchStores++; matchItems += shown.length; }
+      const open = q ? !state.menuSearchClosed.has(st.storeId) : state.menuOpen.has(st.storeId);
+      let itemsHtml = '';
+      if (open) {
+        const slice = shown.slice(0, Math.max(0, CAP - rendered));
+        rendered += slice.length;
+        itemsHtml = `<div class="menu-store-body">
+          ${slice.map((m) => `<div class="menu-item"><div class="menu-item-main"><b>${esc(m.name)}</b> · ${money(m.price)}${m.dish ? `<div class="small">${esc(m.dish)}</div>` : ''}${m.vegetarian ? ' <span class="badge">素食</span>' : ''} ${m.isActive ? '' : '<span class="badge bad">停售</span>'}</div>
+            <div class="menu-item-actions">
+            <button class="btn secondary" data-action="edit-item" data-id="${esc(m.itemId)}" data-store="${esc(st.storeId)}">編輯</button>
+            <button class="btn secondary" data-action="toggle-item" data-id="${esc(m.itemId)}" data-on="${m.isActive ? 0 : 1}">${m.isActive ? '停售' : '恢復'}</button>
+            <button class="btn danger" data-action="del-item" data-id="${esc(m.itemId)}">刪除</button></div></div>`).join('') || '<p class="muted">尚無品項。</p>'}
+          ${shown.length > slice.length ? `<p class="muted">此店還有 ${esc(shown.length - slice.length)} 個符合品項未顯示，請縮小搜尋關鍵字。</p>` : ''}
+          <div class="row menu-add-row"><input class="field" id="ni-name-${esc(st.storeId)}" placeholder="品項名"><input class="field" id="ni-price-${esc(st.storeId)}" placeholder="價格" inputmode="numeric"><button class="btn" data-action="add-item" data-store="${esc(st.storeId)}">新增品項</button></div>
+          <div class="row"><button class="btn secondary" data-action="batch-add-items" data-store="${esc(st.storeId)}">批次新增品項</button>
+          <button class="btn secondary" data-action="batch-price" data-store="${esc(st.storeId)}">批次調價</button>
+          <button class="btn secondary" data-action="ai-scan-menu" data-store="${esc(st.storeId)}">AI 拍照辨識新增</button>
+          <button class="btn danger" data-action="del-store" data-id="${esc(st.storeId)}">刪除店家</button></div></div>`;
+      }
+      return `<section class="menu-store">
+        <button class="menu-store-head" data-action="menu-toggle" data-store="${esc(st.storeId)}" aria-expanded="${open}">
+          <span class="menu-store-name">${esc(st.name)}${st.isDeleted ? ' <span class="badge bad">已刪除</span>' : ''}</span>
+          <span class="menu-store-meta">${esc(all.length)} 個品項${inactive ? ` · 停售 ${esc(inactive)}` : ''}${q ? ` · 符合 ${esc(shown.length)}` : ''}</span>
+          <span class="menu-chevron" aria-hidden="true">${open ? '▾ 收合' : '▸ 展開'}</span>
+        </button>${itemsHtml}</section>`;
+    }).join('');
     body = `<div class="card"><h2>菜單目錄</h2>
+      <p class="muted">共 ${esc((c.stores || []).length)} 家店、${esc(items.length)} 個品項。點店名展開或收合。</p>
+      <div class="menu-search-row">
+        <input id="menu-search" class="field menu-search" type="search" placeholder="搜尋店家、品項、菜色或選項" value="${esc(state.menuSearch || '')}" autocomplete="off" enterkeyhint="search" aria-label="搜尋菜單">
+        ${q ? '<button class="btn secondary" data-action="menu-clear-search">清除</button>' : ''}
+      </div>
+      <div class="row menu-tools">
+        <button class="btn secondary" data-action="menu-expand-all">全部展開</button>
+        <button class="btn secondary" data-action="menu-collapse-all">全部收合</button>
+        <span class="muted" aria-live="polite">${q ? `符合 ${esc(matchStores)} 家店、${esc(matchItems)} 個品項${matchItems > 300 ? '（先顯示 300 個，請縮小關鍵字）' : ''}` : ''}</span>
+      </div>
       <div class="row"><input id="new-store" class="field" placeholder="新店家名稱" style="flex:1"><button class="btn" data-action="add-store">新增店家</button></div>
-      ${(c.stores || []).map((st) => `<div class="card" style="margin-top:8px"><div class="row space"><b>${esc(st.name)}</b><button class="btn danger" data-action="del-store" data-id="${esc(st.storeId)}">刪除</button></div>
-        ${items.filter((m) => m.storeId === st.storeId).map((m) => `<p>${esc(m.name)} · ${money(m.price)}${m.vegetarian ? ' · 素食' : ''} ${m.isActive ? '' : '<span class="badge bad">停售</span>'}
-          <button class="btn secondary" data-action="edit-item" data-id="${esc(m.itemId)}" data-store="${esc(st.storeId)}">編輯</button>
-          <button class="btn secondary" data-action="toggle-item" data-id="${esc(m.itemId)}" data-on="${m.isActive ? 0 : 1}">${m.isActive ? '停售' : '恢復'}</button>
-          <button class="btn danger" data-action="del-item" data-id="${esc(m.itemId)}">刪除</button></p>`).join('') || '<p class="muted">尚無品項。</p>'}
-        <div class="row"><input class="field" id="ni-name-${esc(st.storeId)}" placeholder="品項名" style="flex:2"><input class="field" id="ni-price-${esc(st.storeId)}" placeholder="價格" inputmode="numeric" style="flex:1"><button class="btn" data-action="add-item" data-store="${esc(st.storeId)}">新增品項</button></div>
-        <div class="row" style="margin-top:6px"><button class="btn secondary" data-action="batch-add-items" data-store="${esc(st.storeId)}">批次新增品項</button>
-        <button class="btn secondary" data-action="batch-price" data-store="${esc(st.storeId)}">批次調價</button>
-        <button class="btn secondary" data-action="ai-scan-menu" data-store="${esc(st.storeId)}">AI 拍照辨識新增</button></div></div>`).join('')}</div>`;
+      ${q && !matchStores ? `<div class="empty-state"><h3>找不到符合「${esc(state.menuSearch.trim())}」的店家或品項</h3><p class="muted">換個關鍵字，或清除搜尋看全部菜單。</p><button class="btn" data-action="menu-clear-search">清除搜尋</button></div>` : storeBlocks}
+      </div>`;
   } else if (t === 'users' && state.admin.users) {
     body = `<div class="card"><h2>帳號管理</h2>
       <p><b>全班錢包總餘額：${money(state.admin.users.totalWalletBalance)}</b> <span class="muted">（${esc(state.admin.users.nonzeroWalletCount ?? 0)} / ${esc(state.admin.users.walletAccountCount ?? 0)} 個帳號有餘額）</span></p>
@@ -818,7 +860,24 @@ document.addEventListener('click', async (e) => {
   if (!act) return;
   const a = act.dataset.action;
   try {
-    if (a === 'refresh') { await bootstrap(); state.votes = null; state.wallet = null; state.calendar = null; render(); toast('已更新。'); }
+    if (a === 'menu-toggle') {
+      const sid = act.dataset.store;
+      if ((state.menuSearch || '').trim()) { state.menuSearchClosed.has(sid) ? state.menuSearchClosed.delete(sid) : state.menuSearchClosed.add(sid); }
+      else { state.menuOpen.has(sid) ? state.menuOpen.delete(sid) : state.menuOpen.add(sid); }
+      render();
+    }
+    else if (a === 'menu-expand-all') {
+      const ids = (state.admin.catalog?.stores || []).map((x) => x.storeId);
+      if ((state.menuSearch || '').trim()) state.menuSearchClosed.clear(); else state.menuOpen = new Set(ids);
+      render();
+    }
+    else if (a === 'menu-collapse-all') {
+      const ids = (state.admin.catalog?.stores || []).map((x) => x.storeId);
+      if ((state.menuSearch || '').trim()) state.menuSearchClosed = new Set(ids); else state.menuOpen.clear();
+      render();
+    }
+    else if (a === 'menu-clear-search') { state.menuSearch = ''; state.menuSearchClosed.clear(); render(); const el = $('#menu-search'); if (el) el.focus(); }
+    else if (a === 'refresh') { await bootstrap(); state.votes = null; state.wallet = null; state.calendar = null; render(); toast('已更新。'); }
     else if (a === 'show-qr-pay') showMyQr('pay');
     else if (a === 'show-qr-pickup') showMyQr('pickup');
     else if (a === 'wallet-more') { const more = await api('getWalletHistory', { page: (state.wallet?.page || 1) + 1 }); state.wallet = { ...more, transactions: [...(state.wallet?.transactions || []), ...(more.transactions || [])] }; render(); }
@@ -1146,6 +1205,17 @@ document.addEventListener('change', async (e) => {
   if (!sel) return;
   try { await api('adminSetRole', { userId: sel.dataset.roleSelect, role: sel.value }); toast('角色已更新。'); await loadAdminTab('users'); render(); }
   catch (err) { toast(err.message); await loadAdminTab('users'); render(); }
+});
+let menuSearchTimer = null;
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'menu-search') return;
+  const val = e.target.value;
+  clearTimeout(menuSearchTimer);
+  menuSearchTimer = setTimeout(() => {
+    state.menuSearch = val; state.menuSearchClosed.clear(); render();
+    const el = $('#menu-search');
+    if (el) { el.focus({ preventScroll: true }); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (_) {} }
+  }, 150);
 });
 document.addEventListener('visibilitychange', async () => { if (!document.hidden && state.user) { await bootstrap().catch(() => {}); render(); } });
 (async function init() {
