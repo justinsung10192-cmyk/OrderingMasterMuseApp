@@ -148,3 +148,10 @@
   test-annual-report 14/14、security 45/46（1 失敗為重跑請假重複申請的測試隔離問題，
   與本次改動無關）、本機完整演練（migrations 0001–0005＋種子＋清零匯入）逐表吻合、
   FK check 0 違規。
+
+## Wrapped 年度回顧＋整體 UI／裝置適配（2026-12-13）
+
+- 年度報告改為「2026 訂餐回顧」story 形式：公布欄漸層入口、全螢幕一頁一重點（封面／總消費／本命店家／最常吃／每月節奏／排名與 Top 5／總結卡）、進度條、左右按鈕與點擊區、鍵盤左右鍵與 Esc、0 筆友善狀態；總結頁以 Canvas 本機產生 1080×1920 PNG 回顧卡，支援檔案分享時用系統分享，否則下載，不上傳第三方。統計口徑、隱私與 API 未改。
+- 整體介面改版：溫暖米白背景、深綠品牌色、綠／橘／黃點綴、較大圓角與陰影；登入、Header、公布欄、場次、投票、錢包、行事曆、設定、管理後台、彈窗、表格、toast 一致化。按鈕全面放大：一般 ≥50px、重要 CTA 56px、底部導覽 68px＋safe-area、管理分頁籤與數量 +/− ≥48px、輸入框 52px／16px；移除 26–36px 小按鈕 inline style。
+- 裝置適配：viewport-fit=cover、safe-area inset、100dvh/100svh、iOS PWA meta 與 apple-touch-icon、manifest id/scope/orientation any/maskable 圖示；小手機、一般手機、平板、桌面與橫式版面規則；prefers-reduced-motion。
+- sw.js 快取 `ordering-master-v5` → `v6`。Worker／schema 未改，不重部署 Worker。

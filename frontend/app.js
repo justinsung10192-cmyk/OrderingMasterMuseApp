@@ -50,7 +50,7 @@ function renderLogin() {
   let remember = null;
   try { remember = JSON.parse(localStorage.getItem('meal.remember') || 'null'); } catch (_) {}
   $('#app').innerHTML = `
-    <div class="main">
+    <div class="main login-main">
       <div class="login-hero"><h1>班級訂餐管理系統</h1><p>${esc(state.config?.className || '')} · 訂餐、投票、錢包、核銷</p></div>
       <div class="card">
         <h2>登入</h2>
@@ -59,7 +59,7 @@ function renderLogin() {
         <label class="lbl">密碼</label>
         <input id="login-pw" class="field" type="password" placeholder="••••••••" value="${esc(remember?.password || '')}" autocomplete="current-password">
         <label class="row small" style="margin:6px 0"><input type="checkbox" id="login-remember" ${remember ? 'checked' : ''}> 記住密碼（下次自動帶入）</label>
-        <button class="btn block" id="btn-login">登入</button>
+        <button class="btn block cta" id="btn-login">登入</button>
         <p class="small" style="margin-top:10px">首次登入請使用預設密碼，登入後系統會要求你修改。</p>
         <p class="small" id="login-err" style="color:#b91c1c"></p>
       </div>
@@ -90,7 +90,7 @@ function renderSetup() {
         <input id="setup-pw" class="field" type="password" placeholder="新密碼" autocomplete="new-password">
         <label class="lbl">確認新密碼</label>
         <input id="setup-pw2" class="field" type="password" placeholder="再輸入一次新密碼" autocomplete="new-password">
-        <button class="btn block" id="btn-setup-go">完成設定</button>
+        <button class="btn block cta" id="btn-setup-go">完成設定</button>
         <p class="small" id="setup-err" style="color:#b91c1c"></p>
       </div>
     </div>`;
@@ -115,7 +115,7 @@ async function bootstrap() {
 function headerHtml() {
   const u = state.user || {};
   return `<header class="header"><div class="row space"><div><h1>訂餐通</h1><div class="sub">${esc(state.boot?.announcement || state.config?.className || '')}</div></div>
-    <button class="btn secondary" style="padding:6px 10px;background:transparent;color:#fff;border-color:#fff" data-action="refresh">重新整理</button></div>
+    <button class="btn secondary refresh-btn" data-action="refresh">重新整理</button></div>
     <div class="wallet">${esc(u.name || '')}（${esc(u.seatNo || u.studentNo || '')}）· 錢包 <b>${money(u.walletBalance)}</b>${state.boot?.pureBalanceMode ? ' · 純儲值模式' : ''}</div></header>`;
 }
 function navHtml() {
@@ -124,7 +124,8 @@ function navHtml() {
   let tabs;
   if (role === 'Teacher') tabs = [['calendar', '行事曆'], ['settings', '設定']];
   else { tabs = [['order', '訂餐'], ['vote', '投票'], ['wallet', '錢包'], ['calendar', '行事曆'], ['settings', '設定']]; if (role === 'Admin') tabs.push(['admin', '管理']); }
-  return `<nav class="nav">${tabs.map(([id, label]) => `<button data-view="${id}" class="${state.view === id ? 'on' : ''}">${label}</button>`).join('')}</nav>`;
+  const icons = { order: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>', vote: '<path d="M5 12l4 4L19 6"/>', wallet: '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/>', calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>', settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/>', admin: '<path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/>' };
+  return `<nav class="nav" aria-label="主要導覽">${tabs.map(([id, label]) => `<button data-view="${id}" class="${state.view === id ? 'on' : ''}" aria-current="${state.view === id ? 'page' : 'false'}"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${icons[id] || ''}</svg><span>${label}</span></button>`).join('')}</nav>`;
 }
 // 截止倒數（每秒更新，僅顯示用，不發請求）
 function startCountdowns() {
@@ -165,48 +166,92 @@ function render() {
   $('#app').innerHTML = headerHtml() + `<div class="main">${body}</div>` + navHtml();
   if (state.view === 'order') startCountdowns();
 }
-// 登入後公布欄：管理員公告 + 本人年度訂餐報告（只看自己的；彙總統計，不含錢包/欠費歷程）
+// 登入後公布欄：公告 + Wrapped 式年度回顧入口（只看自己的彙總，不含錢包/欠費）
+function wrappedSlides() {
+  const rep = state.boot?.annualReport; const st = rep?.stats || {}; const year = rep?.year || new Date().getFullYear();
+  const u = state.user || {}; const ranks = st.ranks || {}; const lb = rep?.leaderboard || {};
+  const rankLine = (r) => r ? `第 ${r.rank} 名 / 共 ${r.totalUsers} 人（前 ${r.topPercent}%）` : '—';
+  const lbHtml = (list, fmt) => (list || []).length ? `<ol class="wrapped-lb">${list.map((e) => `<li><span>${esc(e.rank)}. ${esc(e.seatNo)} ${esc(e.name)}${e.isMe ? '（你）' : ''}</span><b>${fmt(e)}</b></li>`).join('')}</ol>` : '<p>尚無排行榜資料</p>';
+  if (!st.orderCount) {
+    return [
+      { cls: 'w1', html: `<p class="w-kicker">${esc(year)} 訂餐回顧</p><h2>${esc(u.name || '')}，<br>今年還沒開始訂餐</h2><p class="w-sub">座號 ${esc(u.seatNo || u.studentNo || '')} · 訂餐次數名次：${esc(rankLine(ranks.orderCount))}</p><div class="w-big">0</div><p>次訂餐。下一餐，就是你的第一頁。</p>` },
+      { cls: 'w6', html: `<p class="w-kicker">全班排行榜</p><h2>大家今年吃了什麼？</h2><h3>訂餐次數 Top 5</h3>${lbHtml(lb.orderCountTop5, (e) => esc(e.value) + ' 次')}<h3>總消費 Top 5</h3>${lbHtml(lb.totalTop5, (e) => money(e.value))}` },
+      { cls: 'w7', html: `<p class="w-kicker">總結</p><h2>${esc(year)}，<br>從下一餐開始</h2><p class="w-sub">目前 0 次 · 總消費 ${money(st.total || 0)} · 名次 ${esc(ranks.orderCount?.rank ?? '—')}</p><button class="btn cta wrapped-share" data-wrapped="share">分享／下載回顧卡</button>` },
+    ];
+  }
+  const maxMonth = Math.max(1, ...(st.monthly || []).map((m) => m.count || 0));
+  const bars = (st.monthly || []).map((m) => `<div class="w-bar-row"><span>${esc(m.month)}月</span><span class="w-bar"><i style="width:${Math.round(((m.count || 0) / maxMonth) * 100)}%"></i></span><b>${esc(m.count)}</b></div>`).join('');
+  return [
+    { cls: 'w1', html: `<p class="w-kicker">${esc(year)} 訂餐回顧</p><h2>${esc(u.name || '')} 的<br>午餐年份</h2><p class="w-sub">座號 ${esc(u.seatNo || u.studentNo || '')}</p><div class="w-big">${esc(st.orderCount)}</div><p>次訂餐，陪你走過 ${esc(st.orderDays)} 天。</p>` },
+    { cls: 'w2', html: `<p class="w-kicker">你的餐費節奏</p><div class="w-big w-money">${money(st.total)}</div><p>今年總消費</p><div class="w-grid"><div><b>${money(st.avg)}</b><span>平均每單</span></div><div><b>${esc(st.orderDays)} 天</b><span>訂餐天數</span></div><div><b>${esc(st.itemQuantity)}</b><span>餐點總份數</span></div><div><b>${esc(st.storeCount)} 家</b><span>去過的店</span></div></div><p class="w-sub">全班平均（匿名）：每人 ${esc(st.classAverage?.orderCount ?? 0)} 次 · ${money(st.classAverage?.total || 0)}</p>` },
+    { cls: 'w3', html: `<p class="w-kicker">你的本命店家</p><h2>${esc(st.topStore?.name || '—')}</h2><div class="w-big">${esc(st.topStore?.count || 0)}</div><p>次造訪 · 共 ${money(st.topStore?.total || 0)}</p><div class="w-list">${(st.topStores || []).map((x) => `<p><span>${esc(x.name)}</span><b>${esc(x.count)} 次</b></p>`).join('')}</div>` },
+    { cls: 'w4', html: `<p class="w-kicker">你最常吃</p><h2>${esc(st.topItem?.name || '—')}</h2><div class="w-big">${esc(st.topItem?.quantity || 0)}</div><p>份 · 出現在 ${esc(st.topItem?.count || 0)} 次訂單 · 吃過 ${esc(st.itemCount)} 種品項</p><div class="w-list">${(st.topItems || []).map((x) => `<p><span>${esc(x.name)}</span><b>${esc(x.quantity)} 份</b></p>`).join('')}</div>` },
+    { cls: 'w5', html: `<p class="w-kicker">每月節奏</p><h2>${st.busiestMonth ? esc(st.busiestMonth.month) + ' 月最熱鬧' : '你的月份'}</h2><p class="w-sub">最活躍：${st.busiestMonth ? `${esc(st.busiestMonth.month)} 月（${esc(st.busiestMonth.count)} 次）` : '—'} · 最常在${esc(st.topWeekday?.label || '—')}訂餐（${esc(st.topWeekday?.count || 0)} 次）</p><div class="w-bars">${bars}</div><p class="w-sub">第一次 ${esc(st.firstDate || '—')} · 最後一次 ${esc(st.lastDate || '—')} · 取餐 ${esc(st.pickedUpCount)} 次（${esc(st.pickupRate)}%）· 取消 ${esc(st.cancelledCount)} 次</p>` },
+    { cls: 'w6', html: `<p class="w-kicker">你的排名</p><h2>訂餐次數<br>${esc(rankLine(ranks.orderCount))}</h2><p class="w-sub">總消費 ${esc(rankLine(ranks.total))} · 訂餐天數 ${esc(rankLine(ranks.orderDays))}</p><h3>全班訂餐次數 Top 5</h3>${lbHtml(lb.orderCountTop5, (e) => esc(e.value) + ' 次')}<h3>全班總消費 Top 5</h3>${lbHtml(lb.totalTop5, (e) => money(e.value))}<p class="w-sub">熱門店家：${(lb.popularStores || []).map((x) => `${esc(x.name)}（${esc(x.count)} 次）`).join('、') || '—'}<br>熱門品項：${(lb.popularItems || []).map((x) => `${esc(x.name)}（${esc(x.quantity)} 份）`).join('、') || '—'}</p>` },
+    { cls: 'w7', html: `<p class="w-kicker">${esc(year)} 總結卡</p><h2>${esc(u.name || '')} 的訂餐回顧</h2><div class="w-summary"><p><span>訂餐次數</span><b>${esc(st.orderCount)} 次</b></p><p><span>總消費</span><b>${money(st.total)}</b></p><p><span>最常訂</span><b>${esc(st.topStore?.name || '—')}</b></p><p><span>最常吃</span><b>${esc(st.topItem?.name || '—')}</b></p><p><span>全班名次</span><b>第 ${esc(ranks.orderCount?.rank ?? '—')} 名</b></p></div><button class="btn cta wrapped-share" data-wrapped="share">分享／下載回顧卡</button><p class="w-sub">回顧卡在本機產生，只含你的摘要與排名。</p>` },
+  ];
+}
+let wrappedIdx = 0;
+function renderWrappedSlide() {
+  const slides = wrappedSlides(); wrappedIdx = Math.max(0, Math.min(wrappedIdx, slides.length - 1));
+  const rootEl = $('#wrapped-root'); if (!rootEl) return;
+  rootEl.innerHTML = `<div class="wrapped-backdrop" role="dialog" aria-modal="true" aria-label="年度訂餐回顧">
+    <div class="wrapped-card ${slides[wrappedIdx].cls}">
+      <div class="wrapped-progress" aria-hidden="true">${slides.map((_, i) => `<span class="${i <= wrappedIdx ? 'on' : ''}"></span>`).join('')}</div>
+      <button class="wrapped-close" data-wrapped="close" aria-label="關閉回顧">×</button>
+      <div class="wrapped-body">${slides[wrappedIdx].html}</div>
+      <div class="wrapped-nav">
+        <button class="btn secondary" data-wrapped="prev" ${wrappedIdx === 0 ? 'disabled' : ''}>上一頁</button>
+        <span aria-live="polite">${wrappedIdx + 1} / ${slides.length}</span>
+        ${wrappedIdx < slides.length - 1 ? '<button class="btn" data-wrapped="next">下一頁</button>' : '<button class="btn" data-wrapped="close">完成</button>'}
+      </div>
+      <button class="wrapped-tap left" data-wrapped="prev" aria-label="上一頁"></button>
+      <button class="wrapped-tap right" data-wrapped="next" aria-label="下一頁"></button>
+    </div></div>`;
+  const closeBtn = rootEl.querySelector('.wrapped-close'); if (closeBtn) closeBtn.focus({ preventScroll: true });
+}
+function openWrapped() { wrappedIdx = 0; if (!$('#wrapped-root')) { const d = document.createElement('div'); d.id = 'wrapped-root'; document.body.appendChild(d); } document.body.classList.add('wrapped-open'); renderWrappedSlide(); }
+function closeWrapped() { const r = $('#wrapped-root'); if (r) r.innerHTML = ''; document.body.classList.remove('wrapped-open'); }
+async function shareWrappedCard() {
+  const rep = state.boot?.annualReport; const st = rep?.stats || {}; const year = rep?.year || new Date().getFullYear(); const u = state.user || {};
+  const canvas = document.createElement('canvas'); canvas.width = 1080; canvas.height = 1920;
+  const c = canvas.getContext('2d'); const g = c.createLinearGradient(0, 0, 1080, 1920);
+  g.addColorStop(0, '#123524'); g.addColorStop(.55, '#1d7a4f'); g.addColorStop(1, '#f59e0b'); c.fillStyle = g; c.fillRect(0, 0, 1080, 1920);
+  c.fillStyle = 'rgba(255,255,255,.14)'; c.beginPath(); c.arc(920, 260, 300, 0, 7); c.fill(); c.beginPath(); c.arc(80, 1680, 260, 0, 7); c.fill();
+  c.fillStyle = '#fff'; c.textAlign = 'left';
+  const wrap = (text, x, y, max, lh, font) => { c.font = font; let line = '', yy = y; for (const ch of String(text)) { if (c.measureText(line + ch).width > max && line) { c.fillText(line, x, yy); line = ch; yy += lh; } else line += ch; } if (line) c.fillText(line, x, yy); return yy + lh; };
+  let y = 220; y = wrap(`${year} 訂餐回顧`, 90, y, 900, 80, '700 56px sans-serif');
+  y = wrap(u.name || '', 90, y + 30, 900, 110, '900 96px sans-serif');
+  c.font = '900 300px sans-serif'; c.fillText(String(st.orderCount || 0), 80, y + 300); y += 380;
+  c.font = '700 54px sans-serif'; c.fillText('次訂餐', 90, y); y += 130;
+  const rows = [['總消費', money(st.total || 0)], ['最常訂', st.topStore?.name || '—'], ['最常吃', st.topItem?.name || '—'], ['全班名次', '第 ' + (st.ranks?.orderCount?.rank ?? '—') + ' 名']];
+  for (const [k, v] of rows) { c.font = '600 44px sans-serif'; c.globalAlpha = .85; c.fillText(k, 90, y); c.globalAlpha = 1; y = wrap(v, 90, y + 72, 900, 76, '800 64px sans-serif') + 36; }
+  c.font = '600 40px sans-serif'; c.fillText('班級訂餐管理系統', 90, 1820);
+  const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+  if (!blob) { toast('回顧卡產生失敗，請再試一次。'); return; }
+  const file = new File([blob], `${year}-ordering-wrapped.png`, { type: 'image/png' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: `${year} 訂餐回顧` }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
+  const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 4000); toast('回顧卡已下載。');
+}
+document.addEventListener('keydown', (e) => {
+  if (!document.body.classList.contains('wrapped-open')) return;
+  if (e.key === 'Escape') closeWrapped();
+  else if (e.key === 'ArrowRight') { wrappedIdx++; renderWrappedSlide(); }
+  else if (e.key === 'ArrowLeft') { wrappedIdx--; renderWrappedSlide(); }
+});
 function renderBulletin() {
   const ann = state.boot?.announcement || '';
-  const rep = state.boot?.annualReport;
-  const st = rep?.stats;
-  let reportHtml = '';
+  const rep = state.boot?.annualReport; const st = rep?.stats;
+  let html = '';
+  if (ann) html += `<div class="card bulletin"><h2>公布欄</h2><p>${esc(ann)}</p></div>`;
   if (rep && st) {
-    const year = esc(rep.year);
-    const ranks = st.ranks || {};
-    const rankText = (r) => r ? `第 ${esc(r.rank)} 名 / 共 ${esc(r.totalUsers)} 人（前 ${esc(r.topPercent)}%）` : '—';
-    const lb = rep.leaderboard || {};
-    const lbList = (list, fmt) => (list || []).map((e) => `<p>${esc(e.rank)}. ${esc(e.seatNo)} ${esc(e.name)}${e.isMe ? ' <span class="badge">你</span>' : ''}：${fmt(e)}</p>`).join('') || '<p class="muted">尚無資料</p>';
-    const leaderboardHtml = `<h3>全班排行榜</h3>
-        <p class="muted">訂餐次數 Top 5</p>${lbList(lb.orderCountTop5, (e) => `${esc(e.value)} 次`)}
-        <p class="muted">總消費 Top 5</p>${lbList(lb.totalTop5, (e) => money(e.value))}
-        <p class="muted">全班最熱門店家</p>${(lb.popularStores || []).map((x) => `<p>${esc(x.name)}：${esc(x.count)} 次</p>`).join('') || '<p class="muted">尚無資料</p>'}
-        <p class="muted">全班最熱門品項</p>${(lb.popularItems || []).map((x) => `<p>${esc(x.name)}：${esc(x.quantity)} 份</p>`).join('') || '<p class="muted">尚無資料</p>'}`;
-    if (!st.orderCount) {
-      reportHtml = `<h3>你的 ${year} 訂餐年度報告</h3><p class="muted">${year} 年還沒有訂餐紀錄，之後訂餐就會在這裡累積你的統計。訂餐次數名次：${rankText(ranks.orderCount)}。</p>
-      <details><summary style="cursor:pointer;font-weight:700">看全班排行榜</summary>${leaderboardHtml}</details>`;
-    } else {
-      const maxMonth = Math.max(1, ...(st.monthly || []).map((m) => m.count || 0));
-      const monthBars = (st.monthly || []).map((m) => `<div class="row" style="gap:6px;margin:2px 0"><span class="muted" style="width:34px">${esc(m.month)}月</span><span style="flex:1;background:var(--accent-soft,#e6f4ea);border-radius:4px;height:12px;position:relative;overflow:hidden"><span style="position:absolute;left:0;top:0;bottom:0;width:${Math.round(((m.count || 0) / maxMonth) * 100)}%;background:var(--accent,#1a7f37)"></span></span><span class="muted">${esc(m.count)} 次 · ${money(m.total)}</span></div>`).join('');
-      reportHtml = `<h3>你的 ${year} 訂餐年度報告</h3>
-      <p>訂餐 <b>${esc(st.orderCount)}</b> 次（${esc(st.orderDays)} 天）· 總消費 <b>${money(st.total)}</b> · 平均每單 ${money(st.avg)} · 訂餐次數第 ${esc(ranks.orderCount?.rank ?? '—')} 名</p>
-      <p class="muted">最常訂：${esc(st.topStore?.name || '—')}（${esc(st.topStore?.count || 0)} 次）· 最常吃：${esc(st.topItem?.name || '—')}（${esc(st.topItem?.quantity || 0)} 份）</p>
-      <details><summary style="cursor:pointer;font-weight:700">看完整年度統計</summary>
-        <p class="muted" style="margin-top:8px">餐點總份數 ${esc(st.itemQuantity)} · 去過 ${esc(st.storeCount)} 家店 · 吃過 ${esc(st.itemCount)} 種品項 · 取消 ${esc(st.cancelledCount)} 次</p>
-        <p class="muted">最活躍月份：${st.busiestMonth ? `${esc(st.busiestMonth.month)} 月（${esc(st.busiestMonth.count)} 次）` : '—'} · 最常訂餐：${esc(st.topWeekday?.label || '—')}（${esc(st.topWeekday?.count || 0)} 次）</p>
-        <p class="muted">第一次訂餐 ${esc(st.firstDate || '—')} · 最後一次 ${esc(st.lastDate || '—')} · 取餐 ${esc(st.pickedUpCount)} 次（${esc(st.pickupRate)}%）</p>
-        <p class="muted">全班平均（匿名）：每人 ${esc(st.classAverage?.orderCount ?? 0)} 次 · ${money(st.classAverage?.total || 0)}</p>
-        <h3>每月訂餐</h3>${monthBars}
-        <h3>最常訂店家</h3>${(st.topStores || []).map((x) => `<p>${esc(x.name)}：${esc(x.count)} 次 · ${money(x.total)}</p>`).join('') || '<p class="muted">無</p>'}
-        <h3>最常吃品項</h3>${(st.topItems || []).map((x) => `<p>${esc(x.name)}：${esc(x.quantity)} 份（${esc(x.count)} 次）</p>`).join('') || '<p class="muted">無</p>'}
-        <h3>你的排名</h3>
-        <p>訂餐次數：${rankText(ranks.orderCount)} · 總消費：${rankText(ranks.total)} · 訂餐天數：${rankText(ranks.orderDays)}</p>
-        ${leaderboardHtml}
-      </details>`;
-    }
+    html += `<section class="wrapped-entry" aria-label="${esc(rep.year)} 訂餐回顧">
+      <div><p class="w-kicker">${esc(rep.year)} 訂餐回顧</p>
+      <h2>${st.orderCount ? `你今年訂了 ${esc(st.orderCount)} 次` : '你的年度回顧來了'}</h2>
+      <p>${st.orderCount ? `最常訂 ${esc(st.topStore?.name || '—')} · 總消費 ${money(st.total)} · 第 ${esc(st.ranks?.orderCount?.rank ?? '—')} 名` : '看看全班今年的熱門店家與排行榜。'}</p></div>
+      <button class="btn cta" data-wrapped="open">開始回顧</button></section>`;
   }
-  if (!ann && !reportHtml) return '';
-  return `<div class="card"><h2>公布欄</h2>${ann ? `<p>${esc(ann)}</p>` : ''}${reportHtml}</div>`;
+  return html;
 }
 function renderOrder() {
   const sessions = (state.boot?.sessions || []).filter((s) => s.isOpen);
@@ -284,8 +329,8 @@ async function openSession(sessionId, adminSeat) {
       return `<div class="card" style="margin-bottom:8px">
         <div class="row space"><div><b>${esc(m.name)}</b> · ${money(m.price)}${m.dish ? `<div class="small">${esc(m.dish)}</div>` : ''}</div>
         <span class="qty"><button data-dec="${esc(m.itemId)}">−</button><span>${sel.quantity}</span><button data-inc="${esc(m.itemId)}">＋</button></span></div>
-        ${(m.options || []).length ? `<div style="margin-top:6px">${[...groups.entries()].map(([g, idxs]) => `<div class="small" style="margin:4px 0"><b>${esc(g)}（必選）</b><br>${idxs.map((i) => { const o = m.options[i]; return `<button class="btn secondary" data-opt="${esc(m.itemId)}|${i}" style="padding:4px 8px;margin:2px;${sel.optionIndexes.includes(i) ? 'background:var(--ledger);color:#fff' : ''}">${esc(o.name)}${o.priceCents ? '（+' + money(o.priceCents / 100) + '）' : ''}</button>`; }).join('')}</div>`).join('')}
-        ${(m.options || []).filter((o) => !(o.required && o.group)).map((o) => `<button class="btn secondary" data-opt="${esc(m.itemId)}|${o.index}" style="padding:4px 8px;margin:2px;${sel.optionIndexes.includes(o.index) ? 'background:var(--ledger);color:#fff' : ''}">${esc(o.name)}${o.priceCents ? '（+' + money(o.priceCents / 100) + '）' : ''}</button>`).join('')}</div>` : ''}
+        ${(m.options || []).length ? `<div style="margin-top:6px">${[...groups.entries()].map(([g, idxs]) => `<div class="small" style="margin:4px 0"><b>${esc(g)}（必選）</b><br>${idxs.map((i) => { const o = m.options[i]; return `<button class="btn secondary chip-btn ${sel.optionIndexes.includes(i) ? 'chip-on' : ''}" data-opt="${esc(m.itemId)}|${i}" aria-pressed="${sel.optionIndexes.includes(i)}">${esc(o.name)}${o.priceCents ? '（+' + money(o.priceCents / 100) + '）' : ''}</button>`; }).join('')}</div>`).join('')}
+        ${(m.options || []).filter((o) => !(o.required && o.group)).map((o) => `<button class="btn secondary chip-btn ${sel.optionIndexes.includes(o.index) ? 'chip-on' : ''}" data-opt="${esc(m.itemId)}|${o.index}" aria-pressed="${sel.optionIndexes.includes(o.index)}">${esc(o.name)}${o.priceCents ? '（+' + money(o.priceCents / 100) + '）' : ''}</button>`).join('')}</div>` : ''}
       </div>`;
     }).join('') || '<p class="muted">此場次尚無菜單。</p>'}
     <label class="lbl">備註</label>
@@ -426,15 +471,15 @@ function renderCalendar() {
   const dayEvs = byDate.get(selDate) || [];
   const myLeaves = state.myLeaves?.leaves || [];
   return renderBulletin() + `<div class="card"><div class="row space"><h2 style="margin:0">行事曆</h2>
-      <span><button class="btn secondary" data-action="cal-prev" style="padding:6px 10px;min-height:36px">‹</button>
+      <span><button class="btn secondary" data-action="cal-prev">‹</button>
       <b>${esc(month)}</b>
-      <button class="btn secondary" data-action="cal-next" style="padding:6px 10px;min-height:36px">›</button></span></div>
+      <button class="btn secondary" data-action="cal-next">›</button></span></div>
     <div class="cal-grid"><div class="cal-head">日</div><div class="cal-head">一</div><div class="cal-head">二</div><div class="cal-head">三</div><div class="cal-head">四</div><div class="cal-head">五</div><div class="cal-head">六</div>${cells}</div>
     <div class="small" style="margin-top:6px">${CAL_CATS.map((c) => `<span class="cal-ev" style="background:${CAL_CAT_COLOR[c]}">${c}</span>`).join(' ')}</div></div>
   <div class="card"><h2>${esc(selDate)} 的事件</h2>
     ${dayEvs.map((e) => `<div class="row space"><div><span class="cal-ev" style="background:${CAL_CAT_COLOR[e.category] || '#e5e7eb'}">${esc(e.category || '未分類')}</span> <b>${esc(e.title)}</b><div class="small">${esc(e.description || '')}</div></div>
-      <span><button class="btn secondary" data-action="cal-edit" data-id="${esc(e.id)}" style="padding:6px 10px;min-height:36px">編輯</button>
-      <button class="btn danger" data-action="cal-del" data-id="${esc(e.id)}" style="padding:6px 10px;min-height:36px">刪除</button></span></div>`).join('') || '<p class="muted">這天沒有事件。</p>'}
+      <span><button class="btn secondary" data-action="cal-edit" data-id="${esc(e.id)}">編輯</button>
+      <button class="btn danger" data-action="cal-del" data-id="${esc(e.id)}">刪除</button></span></div>`).join('') || '<p class="muted">這天沒有事件。</p>'}
     <div class="row"><button class="btn" data-action="cal-add">新增事件</button>
     ${state.user?.role === 'Admin' ? '<button class="btn secondary" data-action="cal-ai">AI 辨識圖片新增</button>' : ''}
     <button class="btn secondary" data-action="cal-logs">${state.calShowLogs ? '隱藏異動紀錄' : '異動紀錄'}</button></div>
@@ -490,7 +535,7 @@ function openItemEditor(item, storeId) {
       <input class="field" style="flex:1;margin:0" placeholder="加價" inputmode="numeric" value="${esc(o.price || '')}" data-opt-price="${i}">
       <label class="small"><input type="checkbox" data-opt-req="${i}" ${o.required ? 'checked' : ''}> 必選</label>
       <input class="field" style="flex:1;margin:0" placeholder="群組" value="${esc(o.group)}" data-opt-group="${i}">
-      <button class="btn danger" data-opt-del="${i}" style="padding:4px 8px;min-height:30px">刪</button></div>`).join('') || '<p class="muted">尚無選項。</p>';
+      <button class="btn danger" data-opt-del="${i}">刪</button></div>`).join('') || '<p class="muted">尚無選項。</p>';
     $$('[data-opt-name]').forEach((el) => el.onchange = () => { options[Number(el.dataset.optName)].name = el.value; });
     $$('[data-opt-price]').forEach((el) => el.onchange = () => { options[Number(el.dataset.optPrice)].price = Number(el.value) || 0; });
     $$('[data-opt-req]').forEach((el) => el.onchange = () => { options[Number(el.dataset.optReq)].required = el.checked; });
@@ -542,8 +587,8 @@ function renderAdmin() {
     const overdue = state.admin.overdue?.overdue || [];
     body = `<div class="card"><h2>總覽（${esc(d.date)}）</h2>
       <p class="muted">今日值日：${(d.dutyStudents || []).map((x) => `${esc(x.seatNo)} ${esc(x.studentName)}`).join('、') || '未排定'}
-        <button class="btn secondary" data-action="duty-set" style="padding:4px 8px;min-height:30px">指派值日</button>
-        <button class="btn secondary" data-action="duty-clear" style="padding:4px 8px;min-height:30px">清除今日值日</button></p>
+        <button class="btn secondary" data-action="duty-set">指派值日</button>
+        <button class="btn secondary" data-action="duty-clear">清除今日值日</button></p>
       <div class="row"><input id="day-pick" type="date" class="field" value="${esc(d.date)}" style="flex:1;margin:0"><button class="btn secondary" data-action="day-summary">查詢該日彙總</button></div>
       <p><b>全班錢包總餘額：${money(d.totalWalletBalance)}</b> <span class="muted">（${esc(d.nonzeroWalletCount ?? 0)} / ${esc(d.walletAccountCount ?? 0)} 個帳號有餘額）</span></p>
       <p class="muted">訂單 ${esc(d.totalOrders)} 筆 · 總額 ${money(d.totalAmount)} · 已付 ${money(d.paidAmount)} · 未結 ${money(d.outstandingAmount)} · 已取餐 ${esc(d.pickedUp)} 人</p>
@@ -554,7 +599,7 @@ function renderAdmin() {
       <button class="btn secondary" data-action="export-orders-csv">匯出訂單 CSV</button>
       <button class="btn secondary" data-action="settle-week">週結算</button>
       <button class="btn secondary" data-action="admin-order">補單／改單</button></div>
-      <h3>今日訂單明細</h3>${(d.orders || []).slice(0, 20).map((o) => `<p class="small">${esc(o.seatNo)} ${esc(o.studentName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · ${esc(o.pickupStatus)} <button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)}" style="padding:2px 8px;min-height:26px;font-size:12px">取消</button></p>`).join('') || '<p class="muted">今日尚無訂單。</p>'}</div>
+      <h3>今日訂單明細</h3>${(d.orders || []).slice(0, 20).map((o) => `<p class="small">${esc(o.seatNo)} ${esc(o.studentName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · ${esc(o.pickupStatus)} <button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)} btn-inline">取消</button></p>`).join('') || '<p class="muted">今日尚無訂單。</p>'}</div>
       <div class="card"><h2>備份</h2><p class="muted">匯出會分頁下載完整資料（每頁 500 筆），不截斷；密碼雜湊、PIN／QR 雜湊、AI 金鑰已剔除。</p><button class="btn secondary" data-action="export-backup">下載備份（JSON）</button>
       <p class="muted" style="margin-top:8px">還原備份請用離線遷移工具（tools/migration/import-supabase.mjs）先驗證再匯入；線上還原需在設定頁的「還原備份」區上傳備份檔並輸入確認碼。</p></div>`;
   } else if (t === 'schedule' && state.admin.schedule) {
@@ -572,14 +617,14 @@ function renderAdmin() {
       <button class="btn secondary" data-action="add-session" data-date="">新增場次</button>
       ${dates.map((d) => `<div class="card" style="margin:8px 0"><b>${esc(d)}（${esc(byDate.get(d)[0].weekday)}）</b>${hol.has(d) ? ' <span class="badge bad">放假</span>' : ''}
         ${byDate.get(d).map((x) => `<p>${esc(x.storeName)} · ${x.isOpen ? '開放中' : '草稿'} · 截止 ${esc(new Date(x.cutoffTime).toLocaleTimeString('zh-Hant-TW', { hour: '2-digit', minute: '2-digit' }))}${x.isTreat ? ` · 請客（上限 ${money(x.treatCap)}，已用 ${money(x.treatUsed)}）` : ''}
-          <button class="btn secondary" data-action="edit-session" data-id="${esc(x.sessionId)}" style="padding:2px 8px;min-height:26px;font-size:12px">編輯</button>
-          <button class="btn secondary" data-action="move-session" data-id="${esc(x.sessionId)}" style="padding:2px 8px;min-height:26px;font-size:12px">搬移日期</button>
-          ${x.isOpen ? `<button class="btn secondary" data-action="close-session" data-id="${esc(x.sessionId)}" style="padding:2px 8px;min-height:26px;font-size:12px">關閉</button>` : ''}
-          <button class="btn danger" data-action="del-session" data-id="${esc(x.sessionId)}" style="padding:2px 8px;min-height:26px;font-size:12px">刪除</button></p>`).join('')}
+          <button class="btn secondary" data-action="edit-session" data-id="${esc(x.sessionId)} btn-inline">編輯</button>
+          <button class="btn secondary" data-action="move-session" data-id="${esc(x.sessionId)} btn-inline">搬移日期</button>
+          ${x.isOpen ? `<button class="btn secondary" data-action="close-session" data-id="${esc(x.sessionId)} btn-inline">關閉</button>` : ''}
+          <button class="btn danger" data-action="del-session" data-id="${esc(x.sessionId)} btn-inline">刪除</button></p>`).join('')}
         <div class="row"><button class="btn secondary" data-action="add-session" data-date="${esc(d)}">在此日新增場次</button>
         <button class="btn secondary" data-action="set-holiday" data-date="${esc(d)}">${hol.has(d) ? '取消放假' : '設放假'}</button></div></div>`).join('') || '<p class="muted">本週尚無場次。</p>'}</div>
     <div class="card"><h2>每日固定店家</h2><p class="muted">設定後自動產生未來 14 天場次（放假除外），每小時自動補展開。</p>
-      ${(s.recurring || []).map((r) => `<p>${esc(r.storeName)} · 每天截止 ${esc(r.cutoffTime)} <button class="btn danger" data-action="recurring-off" data-store="${esc(r.storeId)}" style="padding:2px 8px;min-height:26px;font-size:12px">停用</button></p>`).join('') || '<p class="muted">目前沒有固定店家。</p>'}
+      ${(s.recurring || []).map((r) => `<p>${esc(r.storeName)} · 每天截止 ${esc(r.cutoffTime)} <button class="btn danger" data-action="recurring-off" data-store="${esc(r.storeId)} btn-inline">停用</button></p>`).join('') || '<p class="muted">目前沒有固定店家。</p>'}
       <div class="row"><select id="rec-store" class="field" style="flex:2;margin:0">${(s.stores || []).map((st) => `<option value="${esc(st.storeId)}">${esc(st.name)}</option>`).join('')}</select>
       <input id="rec-cutoff" class="field" value="15:00" style="flex:1;margin:0" placeholder="HH:mm">
       <button class="btn" data-action="recurring-set">設為固定店家</button></div>
@@ -606,7 +651,7 @@ function renderAdmin() {
       <table class="tbl"><tr><th>座號</th><th>姓名</th><th>角色</th><th>錢包</th><th></th></tr>
       ${(state.admin.users.users || []).map((u) => `<tr><td>${esc(u.seatNo || u.studentNo)}</td><td>${esc(u.name)}${u.dutyExempt ? '（免值日）' : ''}</td><td>${esc(u.role)}</td><td>${money(u.walletBalance)}</td>
         <td><button class="btn secondary" data-action="reset-pw" data-id="${esc(u.id)}">重設密碼</button>
-        <select class="field" data-role-select="${esc(u.id)}" style="display:inline-block;width:auto;padding:4px 6px">${['Student', 'Teacher', 'Admin'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${r === 'Admin' ? '管理員' : r === 'Teacher' ? '師長' : '學生'}</option>`).join('')}</select>
+        <select data-role-select="${esc(u.id)}" class="field role-select">${['Student', 'Teacher', 'Admin'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${r === 'Admin' ? '管理員' : r === 'Teacher' ? '師長' : '學生'}</option>`).join('')}</select>
         <button class="btn secondary" data-action="topup" data-id="${esc(u.id)}">儲值</button>
         <button class="btn secondary" data-action="manual-balance" data-id="${esc(u.id)}">調帳</button>
         <button class="btn secondary" data-action="duty-exempt" data-id="${esc(u.id)}" data-on="${u.dutyExempt ? 0 : 1}">${u.dutyExempt ? '取消免值日' : '免值日'}</button>
@@ -634,7 +679,7 @@ function renderAdmin() {
     body = `<div class="card"><h2>每日菜單（內訂）</h2>
       <div class="row"><input id="daily-month" type="month" class="field" value="${esc(state.admin.daily.month || '')}" style="flex:1;margin:0"><button class="btn secondary" data-action="daily-month-go">查詢月份</button></div>
       <p class="muted">${esc(state.admin.daily.month || '')} · 共 ${esc((state.admin.daily.items || []).length)} 筆</p>
-      ${dailyDates.map((d) => `<div class="card" style="margin:8px 0"><b>${esc(d)}</b> <button class="btn danger" data-action="del-daily-day" data-date="${esc(d)}" style="padding:2px 8px;min-height:26px;font-size:12px">刪除整日</button>
+      ${dailyDates.map((d) => `<div class="card" style="margin:8px 0"><b>${esc(d)}</b> <button class="btn danger" data-action="del-daily-day" data-date="${esc(d)} btn-inline">刪除整日</button>
         ${(state.admin.daily.items || []).filter((m) => m.menuDate === d).map((m) => `<p>${esc(stores.get(m.storeId) || '')}：${esc(m.name)} ${money(m.price)} <button class="btn danger" data-action="del-daily-item" data-id="${esc(m.itemId)}">刪除</button></p>`).join('')}</div>`).join('') || '<p class="muted">本月尚無每日菜單。</p>'}
       <div class="row"><button class="btn" data-action="ai-monthly">AI 辨識月菜單匯入</button>
       <button class="btn secondary" data-action="crawl-menu">合作社菜單爬蟲</button>
@@ -648,7 +693,7 @@ function renderAdmin() {
       <button class="btn secondary" data-action="export-activity">匯出 CSV</button></div></div>`;
   } else if (t === 'reco' && state.admin.reco) {
     body = `<div class="card"><h2>推薦店家</h2>
-      ${(state.admin.reco.recommendations || []).map((r) => `<p>${esc(r.storeName)}${r.note ? ` · ${esc(r.note)}` : ''} <span class="small">${esc(new Date(r.createdAt).toLocaleString('zh-Hant-TW'))}</span> <button class="btn danger" data-action="del-reco" data-id="${esc(r.id)}" style="padding:2px 8px;min-height:26px;font-size:12px">刪除</button></p>`).join('') || '<p class="muted">目前沒有推薦。</p>'}</div>`;
+      ${(state.admin.reco.recommendations || []).map((r) => `<p>${esc(r.storeName)}${r.note ? ` · ${esc(r.note)}` : ''} <span class="small">${esc(new Date(r.createdAt).toLocaleString('zh-Hant-TW'))}</span> <button class="btn danger" data-action="del-reco" data-id="${esc(r.id)} btn-inline">刪除</button></p>`).join('') || '<p class="muted">目前沒有推薦。</p>'}</div>`;
   } else if (t === 'treat' && state.admin.treat) {
     body = `<div class="card"><h2>請客場次</h2>
       ${(state.admin.treat.sessions || []).map((x) => `<p>${esc(x.orderDate)} · 每人免費上限 ${money(x.treatCap)} · 已用 ${money(x.treatUsed)}</p>`).join('') || '<p class="muted">目前沒有請客場次。</p>'}
@@ -685,7 +730,7 @@ function renderAdmin() {
       <button class="btn danger" data-action="clear-openai-key">清除 OpenAI 金鑰</button></div>
       <p class="small">Gemini 優先、OpenAI 備援；PDF 辨識（月菜單／合作社）需要 Gemini 金鑰。</p></div>
     <div class="card"><h2>更新日誌管理</h2>
-      ${logs.map((c) => `<p><b>${esc(c.version || '')}</b> ${esc(c.title)}${c.source === 'github' ? ' <span class="badge">GitHub</span>' : ''} ${c.id ? `<button class="btn danger" data-action="del-changelog" data-id="${esc(c.id)}" style="padding:2px 8px;min-height:26px;font-size:12px">刪除</button>` : ''}</p>`).join('') || '<p class="muted">尚無更新日誌。</p>'}
+      ${logs.map((c) => `<p><b>${esc(c.version || '')}</b> ${esc(c.title)}${c.source === 'github' ? ' <span class="badge">GitHub</span>' : ''} ${c.id ? `<button class="btn danger" data-action="del-changelog" data-id="${esc(c.id)} btn-inline">刪除</button>` : ''}</p>`).join('') || '<p class="muted">尚無更新日誌。</p>'}
       <div class="row"><input id="cl-ver" class="field" placeholder="版本" style="flex:1"><input id="cl-title" class="field" placeholder="標題" style="flex:2"></div>
       <input id="cl-body" class="field" placeholder="內容">
       <button class="btn secondary" data-action="add-changelog">新增日誌</button>
@@ -746,6 +791,16 @@ function openAiImportPreview(title, lines, onConfirm, presetStoreId) {
 
 /* ---------- 全域事件委派 ---------- */
 document.addEventListener('click', async (e) => {
+  const wBtn = e.target.closest('[data-wrapped]');
+  if (wBtn) {
+    const w = wBtn.dataset.wrapped;
+    if (w === 'open') openWrapped();
+    else if (w === 'close') closeWrapped();
+    else if (w === 'next') { wrappedIdx++; renderWrappedSlide(); }
+    else if (w === 'prev') { wrappedIdx--; renderWrappedSlide(); }
+    else if (w === 'share') { try { await shareWrappedCard(); } catch (err) { toast('分享失敗：' + err.message); } }
+    return;
+  }
   const closeBtn = e.target.closest('[data-close], [data-close-btn]');
   if (closeBtn) { closeModal(); return; }
   const viewBtn = e.target.closest('[data-view]');
