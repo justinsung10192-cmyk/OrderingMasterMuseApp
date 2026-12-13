@@ -95,7 +95,43 @@ async function api(action, data = {}) {
 }
 function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; $('#toast-root').appendChild(t); setTimeout(() => t.remove(), 2600); }
 function loadScript(src) { return new Promise((resolve, reject) => { if ($(`script[src="${src}"]`)) return resolve(); const s = document.createElement('script'); s.src = src; s.onload = resolve; s.onerror = reject; document.head.appendChild(s); }); }
-function openModal(html) { $('#modal-root').innerHTML = `<div class="modal-backdrop" data-close><div class="modal" role="dialog" aria-modal="true">${html}</div></div>`; document.body.classList.add('modal-open'); }
+function captureScrollState() {
+  const ae = document.activeElement;
+  const focus = ae && ae.id && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)
+    ? { id: ae.id, start: ae.selectionStart, end: ae.selectionEnd } : null;
+  const containers = {};
+  $$('[data-scroll-key]').forEach((el) => { containers[el.dataset.scrollKey] = { top: el.scrollTop, left: el.scrollLeft }; });
+  return { x: window.scrollX || 0, y: window.scrollY || 0, focus, containers };
+}
+function restoreScrollState(saved) {
+  if (!saved) return;
+  $$('[data-scroll-key]').forEach((el) => {
+    const v = saved.containers?.[el.dataset.scrollKey];
+    if (v) { el.scrollTop = Math.min(v.top, Math.max(0, el.scrollHeight - el.clientHeight)); el.scrollLeft = v.left || 0; }
+  });
+  const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  window.scrollTo(saved.x || 0, Math.min(saved.y || 0, maxY));
+  if (saved.focus?.id) {
+    const el = document.getElementById(saved.focus.id);
+    if (el) {
+      el.focus({ preventScroll: true });
+      if (saved.focus.start != null) { try { el.setSelectionRange(saved.focus.start, saved.focus.end ?? saved.focus.start); } catch (_) {} }
+    }
+  }
+}
+function openModal(html, { preserveScroll = null } = {}) {
+  const prev = $('.modal');
+  const keep = preserveScroll ?? Boolean(prev);
+  const top = keep && prev ? prev.scrollTop : 0;
+  const ae = document.activeElement;
+  const focusId = keep && ae?.id && prev?.contains(ae) ? ae.id : '';
+  const selStart = focusId ? ae.selectionStart : null;
+  $('#modal-root').innerHTML = `<div class="modal-backdrop" data-close><div class="modal" role="dialog" aria-modal="true">${html}</div></div>`;
+  document.body.classList.add('modal-open');
+  const modal = $('.modal');
+  if (modal && top) modal.scrollTop = Math.min(top, Math.max(0, modal.scrollHeight - modal.clientHeight));
+  if (focusId) { const el = document.getElementById(focusId); if (el) { el.focus({ preventScroll: true }); if (selStart != null) { try { el.setSelectionRange(selStart, selStart); } catch (_) {} } } }
+}
 function closeModal() { stopScanner(); $('#modal-root').innerHTML = ''; document.body.classList.remove('modal-open'); }
 function stopScanner() { try { state.scanner && state.scanner.stop && state.scanner.stop(); } catch (_) {} state.scanner = null; if (state.qrTimer) { clearInterval(state.qrTimer); state.qrTimer = null; } }
 
@@ -199,7 +235,7 @@ function startCountdowns() {
 }
 async function navigate(view) {
   state.view = view;
-  render();
+  render({ scroll: 'top' });
   const loadErr = (e) => { toast(`載入失敗：${e.message}（可切換分頁或按重新整理重試）`); return null; };
   if (view === 'vote') { if (!state.votes) state.votes = await api('getVotes').catch(loadErr); state.myRecos = await api('listRecommendations').catch(() => ({ recommendations: [] })); }
   if (view === 'wallet') { if (!state.wallet) state.wallet = await api('getWalletHistory').catch(loadErr); state.debts = await api('debtList').catch(() => ({ debts: [] })); }
@@ -208,7 +244,8 @@ async function navigate(view) {
   if (view === 'admin') await loadAdminTab(state.adminTab);
   render();
 }
-function render() {
+function render({ scroll = 'preserve' } = {}) {
+  const savedScroll = scroll === 'preserve' ? captureScrollState() : null;
   if (state.cdTimer) { clearInterval(state.cdTimer); state.cdTimer = null; }
   if (!state.user) { renderLogin(); return; }
   let body = '';
@@ -222,6 +259,8 @@ function render() {
   const header = $('.header');
   if (header) document.documentElement.style.setProperty('--header-h', `${Math.ceil(header.getBoundingClientRect().height)}px`);
   if (state.view === 'order') startCountdowns();
+  if (scroll === 'top') window.scrollTo(0, 0);
+  else restoreScrollState(savedScroll);
 }
 // 登入後公布欄：公告 + Wrapped 式年度回顧入口（只看自己的彙總，不含錢包/欠費）
 function wrappedSlides() {
@@ -427,10 +466,20 @@ async function openSession(sessionId, adminSeat) {
     }).join('') || '<p class="muted">此場次尚無菜單，請等管理員到「每日菜單」或「菜單」補上品項。</p>'}
     <label class="lbl">備註</label>
     <input id="order-note" class="field" maxlength="120" value="${esc(noteDraft)}" placeholder="例如：少冰、不辣" ${canOrder ? '' : 'disabled'}>
-    <div class="row space"><b>總計 <span id="order-total">${money(total / 100)}</span></b>
-      <span>${adminSeat ? `<span class="small">為 ${esc(detail.adminUser?.name || '')}（${esc(detail.adminUser?.seatNo || '')}）補單／改單</span> ` : ''}<button class="btn danger" id="btn-cancel-order" ${existing && !adminSeat && canOrder ? '' : 'disabled'}>取消訂單</button>
-      <button class="btn" id="btn-submit-order" ${canOrder ? '' : 'disabled'}>${existing ? '修改訂單' : '送出訂單'}</button></span></div>
-    <button class="btn secondary block" data-close-btn style="margin-top:8px">關閉</button>`);
+    ${existing && !adminSeat ? `<div class="order-secondary-actions"><button class="btn danger" id="btn-cancel-order" ${canOrder ? '' : 'disabled'}>取消訂單</button></div>` : ''}
+    <div class="modal-footer order-footer">
+      <div class="order-footer-summary">
+        <span>已選 <b>${esc(Object.values(draft).reduce((n, d) => n + (d.quantity || 0), 0))}</b> 份</span>
+        <span>錢包 <b>${money(state.user?.walletBalance)}</b></span>
+        ${detail.isTreat ? `<span>請客折抵上限 <b>${money(detail.treatCapPerPerson ?? detail.treatCap)}</b></span>` : ''}
+        ${adminSeat ? `<span>為 ${esc(detail.adminUser?.name || '')}（${esc(detail.adminUser?.seatNo || '')}）補單／改單</span>` : ''}
+        <span class="order-footer-total">總計 <b id="order-total">${money(total / 100)}</b></span>
+      </div>
+      <div class="modal-footer-actions">
+        <button class="btn secondary" data-close-btn>關閉</button>
+        <button class="btn cta" id="btn-submit-order" ${canOrder ? '' : 'disabled'}>${existing ? '修改訂單' : '送出訂單'}</button>
+      </div>
+    </div>`);
     $$('[data-inc]').forEach((b) => b.onclick = () => { if (!canOrder) { toast('此場次目前不能訂餐。'); return; } const id = b.dataset.inc; const d = draft[id] || (draft[id] = { quantity: 0, optionIndexes: [] }); d.quantity = Math.min(99, d.quantity + 1); renderSheet(); });
     $$('[data-dec]').forEach((b) => b.onclick = () => { if (!canOrder) { toast('此場次目前不能訂餐。'); return; } const id = b.dataset.dec; const d = draft[id]; if (!d) return; d.quantity = Math.max(0, d.quantity - 1); if (!d.quantity) delete draft[id]; renderSheet(); });
     $$('[data-opt]').forEach((b) => b.onclick = () => {
@@ -999,11 +1048,15 @@ function openItemEditor(item, storeId) {
     <label class="lbl">說明</label><input id="item-dish" class="field" maxlength="80" value="${esc(item?.dish || '')}">
     <label class="row small"><input type="checkbox" id="item-veg" ${item?.vegetarian ? 'checked' : ''}> 素食</label>
     <h3>客製選項</h3><div id="item-opts"></div>
-    <button class="btn secondary" id="btn-opt-add">＋ 新增選項</button>
-    <button class="btn block" id="btn-item-go" style="margin-top:10px">儲存</button>
-    <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+    <div class="modal-footer">
+      <div class="modal-footer-actions">
+        <button class="btn secondary" data-close-btn>取消</button>
+        <button class="btn secondary" id="btn-opt-add">＋ 新增選項</button>
+        <button class="btn cta" id="btn-item-go">儲存品項</button>
+      </div>
+    </div>`);
   renderOpts();
-  $('#btn-opt-add').onclick = () => { options.push({ name: '', price: 0, required: false, group: '' }); renderOpts(); };
+  $('#btn-opt-add').onclick = () => { options.push({ name: '', price: 0, required: false, group: '' }); renderOpts(); const rows = $$('#item-opts [data-opt-name]'); const last = rows[rows.length - 1]; if (last) { last.scrollIntoView({ block: 'center' }); last.focus({ preventScroll: true }); } };
   $('#btn-item-go').onclick = async () => {
     try {
       await api('adminSaveMenuItem', { storeId, itemId: item?.itemId, name: $('#item-name').value.trim(), price: Number($('#item-price').value), dish: $('#item-dish').value.trim(), vegetarian: $('#item-veg').checked, options: options.filter((o) => o.name.trim()).map((o) => ({ name: o.name.trim(), price: o.price, required: o.required, group: o.group.trim() })) });
@@ -1370,7 +1423,7 @@ function renderAdmin() {
   } else body = `<div class="card"><p class="muted">載入中…</p></div>`;
   return `<div class="tabs admin-tabs" aria-label="管理分頁">${tabs.map(([id, label]) => `<button data-admin-tab="${id}" class="${t === id ? 'on' : ''}" aria-current="${t === id ? 'page' : 'false'}">${label}</button>`).join('')}</div>${body}`;
 }
-function renderVerifyResult(v) {
+function renderVerifyResult(v, { scrollToResult = false } = {}) {
   const el = $('#verify-result'); if (!el) return;
   state.verifySeatNo = v.student?.seatNo || v.student?.studentNo || '';
   state.verifyUserId = v.student?.id || '';
@@ -1392,7 +1445,7 @@ function renderVerifyResult(v) {
     </div>
     ${group('今日訂單（取餐優先）', todayOrders, '今日沒有訂單。')}
     ${group('歷史／其他未繳訂單', otherUnpaid, '沒有其他未繳訂單。')}`;
-  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (scrollToResult) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 /* ---------- 小工具：ISO 週別、檔案選擇、CSV 下載、AI 匯入預覽 ---------- */
@@ -1416,8 +1469,10 @@ function openAiImportPreview(title, lines, onConfirm, presetStoreId, options = {
     <div style="max-height:40vh;overflow:auto">${lines.map((l) => `<p class="small">${esc(l)}</p>`).join('') || '<p class="muted">沒有辨識到內容。</p>'}</div>
     ${options.note ? `<p class="muted">${esc(options.note)}</p>` : ''}
     ${options.hideStore ? '<input id="ai-store-hidden" type="hidden" value="">' : `<label class="lbl">寫入店家</label><select id="ai-store" class="field">${stores.map((s) => `<option value="${esc(s.storeId)}" ${s.storeId === presetStoreId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`}
-    <button class="btn block" id="btn-ai-import">確認匯入</button>
-    <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+    <div class="modal-footer"><div class="modal-footer-actions">
+      <button class="btn secondary" data-close-btn>取消</button>
+      <button class="btn cta" id="btn-ai-import">確認匯入</button>
+    </div></div>`);
   $('#btn-ai-import').onclick = async () => { try { const r = await onConfirm($('#ai-store')?.value || ''); toast(`匯入完成${r?.createdSessions ? `，建立 ${r.createdSessions} 個草稿場次，請到排程公布` : ''}${r?.saved ? `，寫入 ${r.saved} 個品項` : ''}。`); closeModal(); state.admin.catalog = null; await loadAdminTab('daily'); render(); } catch (e) { toast(e.message); } };
 }
 
@@ -1433,8 +1488,10 @@ function openDailyItemModal(presetDate = '') {
     <label class="lbl">價格（元）</label><input id="daily-item-price" class="field" inputmode="decimal" placeholder="例如：65">
     <label class="lbl">說明</label><input id="daily-item-dish" class="field" maxlength="80" placeholder="可留空">
     <label class="row small"><input type="checkbox" id="daily-item-session" checked> 若尚無場次，一併建立場次（截止當天 10:00）</label>
-    <button class="btn block cta" id="btn-daily-item-go">新增每日品項</button>
-    <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+    <div class="modal-footer"><div class="modal-footer-actions">
+      <button class="btn secondary" data-close-btn>取消</button>
+      <button class="btn cta" id="btn-daily-item-go">新增每日品項</button>
+    </div></div>`);
   $('#btn-daily-item-go').onclick = async () => {
     const storeId = $('#daily-item-store').value;
     const menuDate = $('#daily-item-date').value;
@@ -1479,7 +1536,7 @@ document.addEventListener('click', async (e) => {
   const viewBtn = e.target.closest('[data-view]');
   if (viewBtn) { navigate(viewBtn.dataset.view); return; }
   const tabBtn = e.target.closest('[data-admin-tab]');
-  if (tabBtn) { state.adminTab = tabBtn.dataset.adminTab; render(); await loadAdminTab(tabBtn.dataset.adminTab, { progressive: tabBtn.dataset.adminTab === 'schedule' }); render(); return; }
+  if (tabBtn) { state.adminTab = tabBtn.dataset.adminTab; render({ scroll: 'top' }); await loadAdminTab(tabBtn.dataset.adminTab, { progressive: tabBtn.dataset.adminTab === 'schedule' }); render(); return; }
   const sessionBtn = e.target.closest('[data-session]');
   if (sessionBtn) { try { await openSession(sessionBtn.dataset.session); } catch (err) { toast(err.message); } return; }
   const voteBtn = e.target.closest('[data-vote]');
@@ -1514,11 +1571,11 @@ document.addEventListener('click', async (e) => {
       if ((state.menuSearch || '').trim()) state.menuSearchClosed = new Set(ids); else state.menuOpen.clear();
       render();
     }
-    else if (a === 'menu-clear-search') { state.menuSearch = ''; state.menuSearchClosed.clear(); render(); const el = $('#menu-search'); if (el) el.focus(); }
+    else if (a === 'menu-clear-search') { state.menuSearch = ''; state.menuSearchClosed.clear(); render(); const el = $('#menu-search'); if (el) el.focus({ preventScroll: true }); }
     else if (a === 'jump') { const el = document.getElementById(act.dataset.target); if (el) { if (el.tagName === 'DETAILS') el.open = true; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); const focusable = el.querySelector?.('input,select,textarea,button'); if (focusable && ['INPUT','SELECT','TEXTAREA'].includes(focusable.tagName)) setTimeout(() => focusable.focus({ preventScroll: true }), 350); } }
-    else if (a === 'admin-tab-jump') { state.adminTab = act.dataset.tab; render(); await loadAdminTab(act.dataset.tab, { progressive: act.dataset.tab === 'schedule' }); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+    else if (a === 'admin-tab-jump') { state.adminTab = act.dataset.tab; render({ scroll: 'top' }); await loadAdminTab(act.dataset.tab, { progressive: act.dataset.tab === 'schedule' }); render(); }
     else if (a === 'order-filter') { state.orderFilter = act.dataset.filter || 'all'; render(); }
-    else if (a === 'user-clear-search') { state.userSearch = ''; render(); const el = $('#user-search'); if (el) el.focus(); }
+    else if (a === 'user-clear-search') { state.userSearch = ''; render(); const el = $('#user-search'); if (el) el.focus({ preventScroll: true }); }
     else if (a === 'daily-add-item') { if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog'); openDailyItemModal(act.dataset.date || ''); }
     else if (a === 'refresh') { await bootstrap(); if (state.view === 'vote') { state.votes = await api('getVotes').catch(() => state.votes); } if (state.view === 'wallet') { state.wallet = await api('getWalletHistory').catch(() => state.wallet); state.debts = await api('debtList').catch(() => state.debts); } if (state.view === 'calendar') { state.calendar = await api('calendarList', { month: state.calMonth || taipeiToday().slice(0, 7) }).catch(() => state.calendar); } if (state.view === 'admin') await loadAdminTab(state.adminTab); render(); toast('已更新。'); }
     else if (a === 'show-qr-pay') showMyQr('pay');
@@ -1755,7 +1812,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'batch-add-items') {
       openModal(`<h2>批次新增品項</h2><p class="muted">每行一個品項，格式：名稱,價格（例如：排骨飯,65）</p>
         <textarea id="batch-items" class="field" rows="6" placeholder="排骨飯,65&#10;雞腿飯,70"></textarea>
-        <button class="btn block" id="btn-batch-add-go">新增</button><button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+        <div class="modal-footer"><div class="modal-footer-actions"><button class="btn secondary" data-close-btn>取消</button><button class="btn cta" id="btn-batch-add-go">新增品項</button></div></div>`);
       $('#btn-batch-add-go').onclick = async () => {
         const items = $('#batch-items').value.split('\n').map((l) => l.split(',')).filter((p) => p[0]?.trim() && Number(p[1]) > 0).map((p) => ({ name: p[0].trim(), price: Number(p[1]) }));
         if (!items.length) { toast('請輸入至少一個品項。'); return; }
@@ -1817,7 +1874,7 @@ document.addEventListener('click', async (e) => {
           const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
           const codes = await detector.detect(bmp);
           if (!codes.length) { toast('照片中沒有找到 QR 碼。'); return; }
-          const v = await api('adminResolveVerification', { code: codes[0].rawValue }); renderVerifyResult(v);
+          const v = await api('adminResolveVerification', { code: codes[0].rawValue }); renderVerifyResult(v, { scrollToResult: true });
         } catch (e) { toast(e.message || '掃碼失敗。'); }
         input.value = '';
       };
@@ -1830,8 +1887,8 @@ document.addEventListener('click', async (e) => {
       if (state.verifySeatNo) { const v = await api('adminResolveSeat', { seatNo: state.verifySeatNo }); renderVerifyResult(v); }
     }
     else if (a === 'scan') { startScanner(); }
-    else if (a === 'resolve-pin') { const pin = $('#verify-pin').value.trim(); if (pin.length !== 4) { toast('請輸入 4 位 PIN。'); return; } const v = await api('adminResolvePin', { pin }); renderVerifyResult(v); }
-    else if (a === 'resolve-seat') { const seat = $('#verify-seat').value.trim(); if (!seat) return; const v = await api('adminResolveSeat', { seatNo: seat }); renderVerifyResult(v); }
+    else if (a === 'resolve-pin') { const pin = $('#verify-pin').value.trim(); if (pin.length !== 4) { toast('請輸入 4 位 PIN。'); return; } const v = await api('adminResolvePin', { pin }); renderVerifyResult(v, { scrollToResult: true }); }
+    else if (a === 'resolve-seat') { const seat = $('#verify-seat').value.trim(); if (!seat) return; const v = await api('adminResolveSeat', { seatNo: seat }); renderVerifyResult(v, { scrollToResult: true }); }
     else if (a === 'v-settle') { const r = await api('adminSettleCash', { userId: state.verifyUserId, orderIds: [act.dataset.order] }); toast('已結帳（現金 ' + money(r.settled) + '，其中錢包抵 ' + money(r.walletUsed) + '）。'); if (state.verifySeatNo) { const v = await api('adminResolveSeat', { seatNo: state.verifySeatNo }); renderVerifyResult(v); } }
     else if (a === 'v-pickup') { await api('adminConfirmPickup', { userId: state.verifyUserId, orderIds: [act.dataset.order] }); toast('已標記取餐。'); if (state.verifySeatNo) { const v = await api('adminResolveSeat', { seatNo: state.verifySeatNo }); renderVerifyResult(v); } }
   } catch (err) { toast(err.message || '操作失敗。'); }
@@ -1842,7 +1899,7 @@ async function startScanner() {
   el.innerHTML = '<p class="muted">啟動相機中…</p>';
   const onCode = async (code) => {
     stopScanner();
-    try { const v = await api('adminResolveVerification', { code }); renderVerifyResult(v); } catch (err) { toast(err.message); }
+    try { const v = await api('adminResolveVerification', { code }); renderVerifyResult(v, { scrollToResult: true }); } catch (err) { toast(err.message); }
   };
   try {
     if ('BarcodeDetector' in window) {
@@ -1886,9 +1943,7 @@ document.addEventListener('input', (e) => {
   menuSearchTimer = setTimeout(() => {
     if (id === 'menu-search') { state.menuSearch = val; state.menuSearchClosed.clear(); }
     else state.userSearch = val;
-    render();
-    const el = $('#' + id);
-    if (el) { el.focus({ preventScroll: true }); const n = el.value.length; try { el.setSelectionRange(n, n); } catch (_) {} }
+    render(); // render 會保留捲軸、焦點與游標位置
   }, 150);
 });
 document.addEventListener('visibilitychange', async () => { if (!document.hidden && state.user) { await bootstrap().catch(() => {}); render(); } });
