@@ -209,3 +209,29 @@
   Pages 線上 sw v13、app.js 含預覽與漸進載入，health／CORS 驗證通過。
   線上以臨時 Admin 驗證預覽與未確認／金額不符結算被拒（409），測試帳號已刪除，
   使用者回到 39 人。真機渲染與推播送達仍未驗證。
+
+## 核銷整理＋捲軸保留＋固定底欄（2026-12-14）
+
+- 核銷頁：掃碼／PIN／座號分三區，查詢結果學生座號姓名、錢包與總欠費醒目呈現；
+  今日訂單（取餐優先）與歷史／其他未繳分組。每筆訂單獨立卡片，付款／取餐中文徽章、
+  餐點逐項（品名×數量、單價、小計）、選項逐個標籤（群組＋名稱＋加價，0 元不顯示 +0）、
+  備註獨立醒目區塊（無備註不佔版面），總額與待繳清楚，結帳／部分繳費／取餐／儲值按鈕固定位置。
+- 同套訂單卡套用到學生「我的訂單」、管理總覽今日訂單明細；訂餐場次卡狀態改中文並顯示備註；
+  訂單 CSV 新增選項／備註／待繳欄與中文狀態。後端新增共用 `orderLines`
+  （含 line 小計與選項群組），錢包與總覽訂單回傳 `lines`／`note`；新訂單選項保存群組。
+  結帳／取餐邏輯與權限未改。
+- 捲軸保留：`render()` 預設保留 window scroll、內部捲動容器、搜尋焦點與游標位置，
+  內容變短時 clamp；只有切換主分頁／管理分頁與明確跳轉才回頂。
+  modal 重繪（訂餐數量／選項、說明分頁等）保留 modal scrollTop 與焦點；
+  核銷僅查詢時捲到結果，結帳／取餐後刷新不跳。
+- 固定底欄：訂餐彈窗底部 sticky 顯示已選份數、錢包、請客折抵上限、總計與送出／修改訂單，
+  取消訂單移到底欄外；品項編輯（新增選項／儲存）、每日品項、AI 匯入預覽、批次新增
+  主要操作同樣固定底部，含 safe-area。管理菜單／每日菜單維持上方 sticky 工具列，不遮底部導覽。
+- 本機測試：validate 135/135、security 46/46、exception 379/379、
+  test-verify-order-detail PASS（多品項／多選項／備註／部分繳費／已取餐合成 render，XSS 跳脫）、
+  test-scroll-sticky-footer PASS（假 DOM 驗證 scrollTop／游標保留與 clamp、底欄 sticky/safe-area）、
+  test-global-static、test-session-settings PASS。
+- 部署：GitHub `1fc030ad`（核銷整理，sw v14）、`86c016c8`（捲軸保留＋固定底欄，sw v15）；
+  Worker deployment etag `9245ee67…`（plain_text vars、D1、VAPID secrets、Cron `0 * * * *` 保留並驗證）；
+  Pages 線上 sw v15、app.js／styles.css 含核銷分組、捲軸保留與固定底欄，health／CORS 驗證通過。
+  iPhone 真機渲染、捲軸手感、底欄與底部導覽重疊仍待使用者實測。
