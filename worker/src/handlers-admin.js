@@ -245,9 +245,9 @@ export const adminActions = {
     const storeById = new Map(stores.map((s) => [s.id, s]));
     return {
       weekLabel,
-      stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active) })),
+      stores: stores.filter((s) => !s.is_deleted).map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active), isDeleted: false })),
       holidayDates: holidays.map((h) => h.holiday_date),
-      recurring: recurring.map((r) => ({ storeId: r.store_id, storeName: storeById.get(r.store_id)?.name || '未命名店家', cutoffTime: r.cutoff_time })),
+      recurring: recurring.filter((r) => !storeById.get(r.store_id)?.is_deleted).map((r) => ({ storeId: r.store_id, storeName: storeById.get(r.store_id)?.name || '未命名店家', cutoffTime: r.cutoff_time })),
       sessions: sessions.map((s) => ({ sessionId: s.id, storeId: s.store_id, storeName: storeById.get(s.store_id)?.name || '未命名店家', orderDate: s.order_date, weekday: weekdayName(s.order_date), monthDay: `${Number(s.order_date.slice(5, 7))}/${Number(s.order_date.slice(8, 10))}`, cutoffTime: s.cutoff_iso, isOpen: Boolean(s.is_open), isTreat: Boolean(s.is_treat), treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents) })),
     };
   },
@@ -689,7 +689,7 @@ export const adminActions = {
     const month = reqStr(data.month || taipeiDateString().slice(0, 7), 7);
     if (!/^\d{4}-\d{2}$/.test(month)) throw appError('INVALID_INPUT', '月份格式不正確。');
     const nextMonth = month.slice(5, 7) === '12' ? `${Number(month.slice(0, 4)) + 1}-01` : `${month.slice(0, 5)}${String(Number(month.slice(5, 7)) + 1).padStart(2, '0')}`;
-    const rows = await qAll(ctx.db, "SELECT * FROM menu_items WHERE class_id = ? AND menu_date >= ? AND menu_date < ? AND is_deleted = 0 ORDER BY menu_date ASC, sort_order ASC LIMIT 2000", [ctx.classId, month + '-01', nextMonth + '-01']);
+    const rows = await qAll(ctx.db, "SELECT mi.* FROM menu_items mi JOIN stores st ON st.id = mi.store_id AND st.is_deleted = 0 WHERE mi.class_id = ? AND mi.menu_date >= ? AND mi.menu_date < ? AND mi.is_deleted = 0 ORDER BY mi.menu_date ASC, mi.sort_order ASC LIMIT 2000", [ctx.classId, month + '-01', nextMonth + '-01']);
     return { month, items: rows.map((m) => ({ itemId: m.id, storeId: m.store_id, name: m.name, dish: m.dish || '', price: money(m.price_cents), menuDate: m.menu_date, options: JSON.parse(m.options_json || '[]') })) };
   },
   async adminDeleteDailyMenu(data, ctx) {

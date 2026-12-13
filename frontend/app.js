@@ -609,7 +609,7 @@ function renderSettings() {
 
 /* ---------- 管理員：場次／品項編輯 Modal ---------- */
 function openSessionModal(session) {
-  const stores = state.admin.schedule?.stores || [];
+  const stores = (state.admin.schedule?.stores || []).filter((x) => !x.isDeleted);
   const isNew = !session;
   const cutoff = session ? new Date(session.cutoffTime).toLocaleTimeString('zh-Hant-TW', { hour: '2-digit', minute: '2-digit', hour12: false }) : '15:00';
   openModal(`<h2>${isNew ? '新增場次' : '編輯場次'}</h2>
@@ -733,14 +733,15 @@ function renderAdmin() {
       <button class="btn danger" data-action="recurring-clear" style="margin-top:8px">取消全部固定店家（已排場次退款刪除）</button></div>`;
   } else if (t === 'menu' && state.admin.catalog) {
     const c = state.admin.catalog;
-    const items = c.items || c.menuItems || [];
+    const items = (c.items || c.menuItems || []).filter((m) => !m.isDeleted);
+    const visibleStores = (c.stores || []).filter((st) => !st.isDeleted);
     const byStore = new Map();
     for (const m of items) { if (!byStore.has(m.storeId)) byStore.set(m.storeId, []); byStore.get(m.storeId).push(m); }
     const q = (state.menuSearch || '').trim().toLowerCase();
     const itemMatch = (m) => !q || [m.name, m.dish, ...(m.options || []).map((o) => o.name)].some((x) => String(x || '').toLowerCase().includes(q));
     let matchStores = 0, matchItems = 0, rendered = 0;
     const CAP = q ? 300 : Infinity;
-    const storeBlocks = (c.stores || []).map((st) => {
+    const storeBlocks = visibleStores.map((st) => {
       const all = byStore.get(st.storeId) || [];
       const inactive = all.filter((m) => !m.isActive).length;
       const storeHit = q && String(st.name || '').toLowerCase().includes(q);
@@ -767,13 +768,13 @@ function renderAdmin() {
       }
       return `<section class="menu-store">
         <button class="menu-store-head" data-action="menu-toggle" data-store="${esc(st.storeId)}" aria-expanded="${open}">
-          <span class="menu-store-name">${esc(st.name)}${st.isDeleted ? ' <span class="badge bad">已刪除</span>' : ''}</span>
+          <span class="menu-store-name">${esc(st.name)}</span>
           <span class="menu-store-meta">${esc(all.length)} 個品項${inactive ? ` · 停售 ${esc(inactive)}` : ''}${q ? ` · 符合 ${esc(shown.length)}` : ''}</span>
           <span class="menu-chevron" aria-hidden="true">${open ? '▾ 收合' : '▸ 展開'}</span>
         </button>${itemsHtml}</section>`;
     }).join('');
     body = `<div class="card"><h2>菜單目錄</h2>
-      <p class="muted">共 ${esc((c.stores || []).length)} 家店、${esc(items.length)} 個品項。點店名展開或收合。</p>
+      <p class="muted">共 ${esc(visibleStores.length)} 家店、${esc(items.length)} 個品項。點店名展開或收合。</p>
       <div class="menu-search-row">
         <input id="menu-search" class="field menu-search" type="search" placeholder="搜尋店家、品項、菜色或選項" value="${esc(state.menuSearch || '')}" autocomplete="off" enterkeyhint="search" aria-label="搜尋菜單">
         ${q ? '<button class="btn secondary" data-action="menu-clear-search">清除</button>' : ''}
@@ -923,7 +924,7 @@ async function copyText(t) {
   catch { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (_) {} ta.remove(); return ok; }
 }
 function openAiImportPreview(title, lines, onConfirm, presetStoreId) {
-  const stores = state.admin.catalog?.stores || [];
+  const stores = (state.admin.catalog?.stores || []).filter((x) => !x.isDeleted);
   openModal(`<h2>${esc(title)}</h2>
     <div style="max-height:40vh;overflow:auto">${lines.map((l) => `<p class="small">${esc(l)}</p>`).join('') || '<p class="muted">沒有辨識到內容。</p>'}</div>
     <label class="lbl">寫入店家</label><select id="ai-store" class="field">${stores.map((s) => `<option value="${esc(s.storeId)}" ${s.storeId === presetStoreId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
@@ -975,12 +976,12 @@ document.addEventListener('click', async (e) => {
       render();
     }
     else if (a === 'menu-expand-all') {
-      const ids = (state.admin.catalog?.stores || []).map((x) => x.storeId);
+      const ids = (state.admin.catalog?.stores || []).filter((x) => !x.isDeleted).map((x) => x.storeId);
       if ((state.menuSearch || '').trim()) state.menuSearchClosed.clear(); else state.menuOpen = new Set(ids);
       render();
     }
     else if (a === 'menu-collapse-all') {
-      const ids = (state.admin.catalog?.stores || []).map((x) => x.storeId);
+      const ids = (state.admin.catalog?.stores || []).filter((x) => !x.isDeleted).map((x) => x.storeId);
       if ((state.menuSearch || '').trim()) state.menuSearchClosed = new Set(ids); else state.menuOpen.clear();
       render();
     }
