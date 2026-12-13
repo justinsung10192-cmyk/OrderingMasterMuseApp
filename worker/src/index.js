@@ -13,7 +13,7 @@ import { sendPushToClass, sendPushToUser, pushConfigured } from './push.js';
 const HANDLERS = { ...coreActions, ...adminActions, ...extraActions };
 const PUBLIC = new Set(['getPublicConfig', 'login']); // completeSetup 需登入（以預設密碼登入後、must_change_password 狀態下呼叫），照舊系統
 const TEACHER_ALLOWED = new Set([
-  'getBootstrap', 'getMe', 'getSession', 'getChangelog',
+  'getBootstrap', 'getMe', 'getSession', 'getChangelog', 'getAnnualReport',
   'calendarList', 'calendarCreate', 'calendarUpdate', 'calendarDelete', 'calendarLogs',
   'completeSetup', 'updateProfile', 'changePassword', 'logout',
   'pushSubscribe', 'pushUnsubscribe',

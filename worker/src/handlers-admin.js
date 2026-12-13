@@ -16,12 +16,28 @@ import { coreActions } from './handlers-core.js';
 
 function money(c) { return Math.round(Number(c || 0)) / 100; }
 
+// 全班錢包總餘額（2026-12-13 新增）：SQL 聚合整數分，避免前端逐筆加總誤差。僅管理員 handler 使用。
+async function walletTotals(db, classId) {
+  const r = await qOne(db, `SELECT COALESCE(SUM(wallet_balance_cents), 0) AS total_cents,
+      COUNT(*) AS account_count,
+      COALESCE(SUM(CASE WHEN wallet_balance_cents <> 0 THEN 1 ELSE 0 END), 0) AS nonzero_count
+    FROM users WHERE class_id = ?`, [classId]);
+  const totalCents = Math.round(Number(r?.total_cents || 0));
+  return {
+    totalWalletBalance: money(totalCents),
+    totalWalletBalanceCents: totalCents,
+    walletAccountCount: Number(r?.account_count || 0),
+    nonzeroWalletCount: Number(r?.nonzero_count || 0),
+  };
+}
+
 // 線上備份還原（#77）接受的表與可寫入欄位白名單（對照 migrations/0001_init.sql＋0002）。
 // 不在白名單的欄位一律忽略，避免備份檔夾帶未知欄位寫入。
-const RESTORE_TABLES = ['classes', 'users', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
+const RESTORE_TABLES = ['classes', 'users', 'user_annual_reports', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
 const RESTORE_COLUMNS = {
   classes: ['id', 'class_id', 'name', 'pure_balance_mode', 'overdue_remind_hours', 'votes_per_week', 'settlement_cutoff', 'created_at', 'updated_at'],
   users: ['id', 'class_id', 'student_no', 'seat_no', 'student_name', 'email', 'role', 'wallet_balance_cents', 'is_disabled', 'must_change_password', 'duty_exempt', 'auth_version', 'legacy_id', 'created_at', 'updated_at'],
+  user_annual_reports: ['id', 'class_id', 'user_id', 'year', 'stats_json', 'generated_at', 'created_at', 'updated_at'],
   stores: ['id', 'class_id', 'name', 'sort_order', 'is_active', 'is_deleted', 'legacy_id', 'created_at', 'updated_at'],
   menu_items: ['id', 'class_id', 'store_id', 'name', 'dish', 'price_cents', 'options_json', 'menu_date', 'is_vegetarian', 'is_active', 'is_deleted', 'sort_order', 'legacy_id', 'created_at', 'updated_at'],
   sessions: ['id', 'class_id', 'store_id', 'order_date', 'cutoff_at', 'cutoff_iso', 'week_label', 'is_open', 'is_treat', 'treat_cap_cents', 'treat_used_cents', 'start_notice_sent', 'cutoff_reminder_sent', 'closed_at', 'is_deleted', 'legacy_id', 'created_at', 'updated_at'],
@@ -296,7 +312,8 @@ export const adminActions = {
       studentName: r.student_name || '已刪除帳號', debt: money(r.debt_cents), orderCount: Number(r.order_count),
     }]));
     const dutyStudents = await computeDuty(ctx.db, ctx.classId, date);
-    return { ...summary, unpaidDebtors: [...debtMap.values()].sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo))), dutyStudents };
+    const totals = await walletTotals(ctx.db, ctx.classId);
+    return { ...summary, ...totals, unpaidDebtors: [...debtMap.values()].sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo))), dutyStudents };
   },
   async adminGetDaySummary(data, ctx) {
     return adminActions.adminGetDashboard(data, ctx);
@@ -335,7 +352,8 @@ export const adminActions = {
   },
   async adminListUsers(_data, ctx) {
     const users = await qAll(ctx.db, 'SELECT * FROM users WHERE class_id = ? ORDER BY seat_no ASC', [ctx.classId]);
-    return { adminCount: users.filter((u) => u.role === 'Admin' && !u.is_disabled).length, users: users.map(publicUser) };
+    const totals = await walletTotals(ctx.db, ctx.classId);
+    return { adminCount: users.filter((u) => u.role === 'Admin' && !u.is_disabled).length, ...totals, users: users.map(publicUser) };
   },
   async adminCreateUser(data, ctx) {
     const studentNo = reqStr(data.studentNo, 30);
@@ -461,7 +479,7 @@ export const adminActions = {
   async adminResetAllData(data, ctx) {
     if (data.confirm !== 'RESET-ALL') throw appError('INVALID_INPUT', '請傳入 confirm=RESET-ALL 以確認清除全部資料。');
     // 刪除順序子表先行（migration 0004 起 FK 強制執行，父表先刪會被 RESTRICT 擋下）
-    const tables = ['transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog'];
+    const tables = ['user_annual_reports', 'transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog'];
     // 單一 batch 原子清除（中途失敗整批 rollback，不留半套資料）
     await ctx.db.batch([
       ...tables.map((t) => stmt(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId])),
@@ -496,7 +514,7 @@ export const adminActions = {
   },
   // ---- 備份還原（分頁匯出：修正舊 adminExportBackup 無分頁被截斷在 1000 筆的問題）----
   async adminExportBackup(_data, ctx) {
-    const tables = ['classes', 'users', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
+    const tables = ['classes', 'users', 'user_annual_reports', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
     const dump = { exportedAt: new Date().toISOString(), classId: ctx.classId, tables: {} };
     for (const t of tables) {
       const rows = [];
@@ -585,7 +603,7 @@ export const adminActions = {
     // 刪除本班現有資料（classes 例外：upsert；users 最後刪，避免中途查不到帳號；
     // 子表先行，migration 0004 起 FK 強制執行，父表先刪會被 RESTRICT 擋下。
     // audit_log 不刪：紀錄須保留，且 actor_id 刻意不加 FK，刪 users 不受影響）
-    const deleteOrder = ['transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'app_settings', 'changelog'];
+    const deleteOrder = ['user_annual_reports', 'transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'app_settings', 'changelog'];
     // 刪除以單一 batch 原子執行；舊 token/推播/冪等鍵在 users 之前清（本班範圍）
     await ctx.db.batch([
       ...deleteOrder.map((t) => stmt(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId])),
@@ -595,7 +613,7 @@ export const adminActions = {
       stmt(ctx.db, 'DELETE FROM users WHERE class_id = ?', [ctx.classId]),
     ]);
     // 寫入（依依賴順序：classes → users → stores → 其餘）
-    const insertOrder = ['classes', 'users', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
+    const insertOrder = ['classes', 'users', 'user_annual_reports', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
     for (const t of insertOrder) {
       const pending = [];
       const flush = async () => {

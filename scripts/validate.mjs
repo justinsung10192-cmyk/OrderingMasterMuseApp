@@ -62,6 +62,7 @@ function taipeiHourOf(iso) {
 function resetTestData() {
   const sql = `
 UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1, wallet_balance_cents=0, is_disabled=0, role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END WHERE class_id='demo' AND student_no IN ('01','02','05');
+UPDATE users SET wallet_balance_cents=0 WHERE class_id='demo';
 DELETE FROM login_attempts WHERE key LIKE 'pin:%';
 DELETE FROM verification_records WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
 DELETE FROM votes WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
@@ -113,6 +114,12 @@ async function main() {
   const me = await must('getMe', {}, stu01, 'getMe');
   check('getMe 回傳正確帳號', me?.user?.studentNo === '01');
   await mustFail('completeSetup', { studentName: 'X', password: 'Xxxxxxxx1' }, stu01, '已完成設定者再次 completeSetup 被拒');
+  console.log('-- 全班錢包總餘額 --');
+  const usersZero = await must('adminListUsers', {}, adminToken, '清零後管理員列出帳號（含總餘額）');
+  check('清零後全班總餘額為 0', usersZero?.totalWalletBalanceCents === 0 && usersZero?.totalWalletBalance === 0 && usersZero?.nonzeroWalletCount === 0, JSON.stringify({ t: usersZero?.totalWalletBalance, c: usersZero?.totalWalletBalanceCents }));
+  const dashZero = await must('adminGetDashboard', {}, adminToken, '清零後管理員總覽（含總餘額）');
+  check('總覽總餘額為 0 且帳號數正確', dashZero?.totalWalletBalanceCents === 0 && dashZero?.walletAccountCount === (usersZero?.users || []).length);
+  await mustFail('adminListUsers', {}, stu01, '學生不可取得全班總餘額（帳號列表被拒）', 'FORBIDDEN');
 
   console.log('-- 菜單／場次排程 --');
   const storeA = await must('adminSaveStore', { name: `T-測試店A-${TS}` }, adminToken, '管理員新增店家 A');
@@ -198,6 +205,27 @@ async function main() {
   await mustFail('adminGetDashboard', {}, stu01, '學生呼叫管理員 API 被拒', 'FORBIDDEN');
   const dash = await must('adminGetDashboard', {}, adminToken, '管理員總覽');
   check('總覽含今日訂單', (dash?.totalOrders || 0) >= 1);
+  // 不同餘額加總：01 儲值 $30.50、02 儲值 $12.25（此時其餘帳號皆 0）→ 總額應為 $42.75
+  const u02 = users.users.find((u) => u.studentNo === '02');
+  await must('adminTopUp', { userId: u01.id, amount: 30.5 }, adminToken, '總餘額測試：01 儲值 $30.50');
+  await must('adminTopUp', { userId: u02.id, amount: 12.25 }, adminToken, '總餘額測試：02 儲值 $12.25');
+  const dashTotal = await must('adminGetDashboard', {}, adminToken, '總餘額測試：管理員總覽');
+  check('總覽全班總餘額 = $42.75（4275 分、2 帳號有餘額）', dashTotal?.totalWalletBalanceCents === 4275 && Math.abs(dashTotal?.totalWalletBalance - 42.75) < 0.001 && dashTotal?.nonzeroWalletCount === 2, JSON.stringify({ t: dashTotal?.totalWalletBalance, c: dashTotal?.totalWalletBalanceCents, n: dashTotal?.nonzeroWalletCount }));
+  const usersTotal = await must('adminListUsers', {}, adminToken, '總餘額測試：管理員帳號列表');
+  check('帳號頁總餘額與總覽一致', usersTotal?.totalWalletBalanceCents === dashTotal?.totalWalletBalanceCents && usersTotal?.walletAccountCount === dashTotal?.walletAccountCount);
+  console.log('-- 年度訂餐報告／排名 --');
+  await mustFail('getAnnualReport', {}, '', '未登入不可看年度報告');
+  const rep01 = await must('getAnnualReport', {}, stu01, '學生 01 本人年度報告');
+  check('本人報告含訂餐統計與三項排名', (rep01?.stats?.orderCount || 0) >= 1 && rep01?.stats?.ranks?.orderCount?.rank >= 1 && rep01?.stats?.ranks?.total?.totalUsers >= 37, JSON.stringify(rep01?.stats?.ranks));
+  check('每月加總 = 年度總額', (rep01?.stats?.monthly || []).reduce((x, m) => x + m.totalCents, 0) === rep01?.stats?.totalCents);
+  const repSpoof = await must('getAnnualReport', { userId: u02.id }, stu01, '傳入他人 userId 仍只回本人報告');
+  check('不可藉 userId 取得他人詳細報告', repSpoof?.stats?.orderCount === rep01?.stats?.orderCount && repSpoof?.stats?.totalCents === rep01?.stats?.totalCents);
+  const rep02 = await must('getAnnualReport', {}, stu02, '學生 02 年度報告（0 訂單）');
+  check('0 訂單報告與名次正確', rep02?.stats?.orderCount === 0 && rep02?.stats?.ranks?.orderCount?.rank > rep01?.stats?.ranks?.orderCount?.rank, JSON.stringify(rep02?.stats?.ranks));
+  check('排行榜 Top5 只含座號/姓名/數值', (rep01?.leaderboard?.orderCountTop5 || []).length >= 1 && (rep01?.leaderboard?.orderCountTop5 || []).length <= 5 && rep01.leaderboard.orderCountTop5.every((e) => e.seatNo && e.name && typeof e.value === 'number' && !('walletBalance' in e)));
+  await mustFail('getAnnualReport', { year: 1800 }, stu01, '年度範圍外被拒');
+  const boot01 = await must('getBootstrap', {}, stu01, 'bootstrap 附公布欄資料');
+  check('bootstrap 含 announcement 與 annualReport 欄位', 'announcement' in (boot01 || {}) && 'annualReport' in (boot01 || {}));
   await mustFail('adminSetRole', { userId: u01.id, role: 'Admin' }, stu01, '學生改角色被拒');
   const me05 = await must('getMe', {}, adminToken, '管理員 getMe');
   await mustFail('adminSetRole', { userId: me05.user.id, role: 'Student' }, adminToken, '最後一位管理員不可被降級');

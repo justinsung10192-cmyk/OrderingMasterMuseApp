@@ -107,6 +107,10 @@ function renderSetup() {
 async function bootstrap() {
   state.boot = await api('getBootstrap');
   state.user = state.boot.user;
+  // 無快照時動態計算本人年度報告，讓公布欄登入後立即顯示（有快照則 bootstrap 已附上，不多一輪請求）
+  if (!state.boot.annualReport) {
+    state.boot.annualReport = await api('getAnnualReport').catch(() => null);
+  }
 }
 function headerHtml() {
   const u = state.user || {};
@@ -161,11 +165,54 @@ function render() {
   $('#app').innerHTML = headerHtml() + `<div class="main">${body}</div>` + navHtml();
   if (state.view === 'order') startCountdowns();
 }
+// 登入後公布欄：管理員公告 + 本人年度訂餐報告（只看自己的；彙總統計，不含錢包/欠費歷程）
+function renderBulletin() {
+  const ann = state.boot?.announcement || '';
+  const rep = state.boot?.annualReport;
+  const st = rep?.stats;
+  let reportHtml = '';
+  if (rep && st) {
+    const year = esc(rep.year);
+    const ranks = st.ranks || {};
+    const rankText = (r) => r ? `第 ${esc(r.rank)} 名 / 共 ${esc(r.totalUsers)} 人（前 ${esc(r.topPercent)}%）` : '—';
+    const lb = rep.leaderboard || {};
+    const lbList = (list, fmt) => (list || []).map((e) => `<p>${esc(e.rank)}. ${esc(e.seatNo)} ${esc(e.name)}${e.isMe ? ' <span class="badge">你</span>' : ''}：${fmt(e)}</p>`).join('') || '<p class="muted">尚無資料</p>';
+    const leaderboardHtml = `<h3>全班排行榜</h3>
+        <p class="muted">訂餐次數 Top 5</p>${lbList(lb.orderCountTop5, (e) => `${esc(e.value)} 次`)}
+        <p class="muted">總消費 Top 5</p>${lbList(lb.totalTop5, (e) => money(e.value))}
+        <p class="muted">全班最熱門店家</p>${(lb.popularStores || []).map((x) => `<p>${esc(x.name)}：${esc(x.count)} 次</p>`).join('') || '<p class="muted">尚無資料</p>'}
+        <p class="muted">全班最熱門品項</p>${(lb.popularItems || []).map((x) => `<p>${esc(x.name)}：${esc(x.quantity)} 份</p>`).join('') || '<p class="muted">尚無資料</p>'}`;
+    if (!st.orderCount) {
+      reportHtml = `<h3>你的 ${year} 訂餐年度報告</h3><p class="muted">${year} 年還沒有訂餐紀錄，之後訂餐就會在這裡累積你的統計。訂餐次數名次：${rankText(ranks.orderCount)}。</p>
+      <details><summary style="cursor:pointer;font-weight:700">看全班排行榜</summary>${leaderboardHtml}</details>`;
+    } else {
+      const maxMonth = Math.max(1, ...(st.monthly || []).map((m) => m.count || 0));
+      const monthBars = (st.monthly || []).map((m) => `<div class="row" style="gap:6px;margin:2px 0"><span class="muted" style="width:34px">${esc(m.month)}月</span><span style="flex:1;background:var(--accent-soft,#e6f4ea);border-radius:4px;height:12px;position:relative;overflow:hidden"><span style="position:absolute;left:0;top:0;bottom:0;width:${Math.round(((m.count || 0) / maxMonth) * 100)}%;background:var(--accent,#1a7f37)"></span></span><span class="muted">${esc(m.count)} 次 · ${money(m.total)}</span></div>`).join('');
+      reportHtml = `<h3>你的 ${year} 訂餐年度報告</h3>
+      <p>訂餐 <b>${esc(st.orderCount)}</b> 次（${esc(st.orderDays)} 天）· 總消費 <b>${money(st.total)}</b> · 平均每單 ${money(st.avg)} · 訂餐次數第 ${esc(ranks.orderCount?.rank ?? '—')} 名</p>
+      <p class="muted">最常訂：${esc(st.topStore?.name || '—')}（${esc(st.topStore?.count || 0)} 次）· 最常吃：${esc(st.topItem?.name || '—')}（${esc(st.topItem?.quantity || 0)} 份）</p>
+      <details><summary style="cursor:pointer;font-weight:700">看完整年度統計</summary>
+        <p class="muted" style="margin-top:8px">餐點總份數 ${esc(st.itemQuantity)} · 去過 ${esc(st.storeCount)} 家店 · 吃過 ${esc(st.itemCount)} 種品項 · 取消 ${esc(st.cancelledCount)} 次</p>
+        <p class="muted">最活躍月份：${st.busiestMonth ? `${esc(st.busiestMonth.month)} 月（${esc(st.busiestMonth.count)} 次）` : '—'} · 最常訂餐：${esc(st.topWeekday?.label || '—')}（${esc(st.topWeekday?.count || 0)} 次）</p>
+        <p class="muted">第一次訂餐 ${esc(st.firstDate || '—')} · 最後一次 ${esc(st.lastDate || '—')} · 取餐 ${esc(st.pickedUpCount)} 次（${esc(st.pickupRate)}%）</p>
+        <p class="muted">全班平均（匿名）：每人 ${esc(st.classAverage?.orderCount ?? 0)} 次 · ${money(st.classAverage?.total || 0)}</p>
+        <h3>每月訂餐</h3>${monthBars}
+        <h3>最常訂店家</h3>${(st.topStores || []).map((x) => `<p>${esc(x.name)}：${esc(x.count)} 次 · ${money(x.total)}</p>`).join('') || '<p class="muted">無</p>'}
+        <h3>最常吃品項</h3>${(st.topItems || []).map((x) => `<p>${esc(x.name)}：${esc(x.quantity)} 份（${esc(x.count)} 次）</p>`).join('') || '<p class="muted">無</p>'}
+        <h3>你的排名</h3>
+        <p>訂餐次數：${rankText(ranks.orderCount)} · 總消費：${rankText(ranks.total)} · 訂餐天數：${rankText(ranks.orderDays)}</p>
+        ${leaderboardHtml}
+      </details>`;
+    }
+  }
+  if (!ann && !reportHtml) return '';
+  return `<div class="card"><h2>公布欄</h2>${ann ? `<p>${esc(ann)}</p>` : ''}${reportHtml}</div>`;
+}
 function renderOrder() {
   const sessions = (state.boot?.sessions || []).filter((s) => s.isOpen);
   const myOrders = new Map((state.boot?.orders || []).map((o) => [o.sessionId, o]));
   const holidays = new Set(state.boot?.holidays || []);
-  if (!sessions.length) return `<div class="card"><h2>訂餐</h2><p class="muted">目前沒有開放中的場次。請等管理員公布本週菜單。</p></div>`;
+  if (!sessions.length) return renderBulletin() + `<div class="card"><h2>訂餐</h2><p class="muted">目前沒有開放中的場次。請等管理員公布本週菜單。</p></div>`;
   // 依週分組、週內依日期分組（可折疊），每場次附即時截止倒數
   const weeks = new Map();
   for (const s of sessions) {
@@ -184,7 +231,7 @@ function renderOrder() {
     </button>`;
   };
   const weekday = (d) => ['日', '一', '二', '三', '四', '五', '六'][new Date(d + 'T00:00:00Z').getUTCDay()];
-  return `<div class="card"><h2>訂餐</h2><p class="muted">點一場次下單；截止前可修改或取消。</p></div>` +
+  return renderBulletin() + `<div class="card"><h2>訂餐</h2><p class="muted">點一場次下單；截止前可修改或取消。</p></div>` +
     [...weeks.entries()].map(([w, days]) => {
       const dates = [...days.keys()].sort();
       const range = dates.length ? `${dates[0].slice(5)} ～ ${dates[dates.length - 1].slice(5)}` : '';
@@ -378,7 +425,7 @@ function renderCalendar() {
   }
   const dayEvs = byDate.get(selDate) || [];
   const myLeaves = state.myLeaves?.leaves || [];
-  return `<div class="card"><div class="row space"><h2 style="margin:0">行事曆</h2>
+  return renderBulletin() + `<div class="card"><div class="row space"><h2 style="margin:0">行事曆</h2>
       <span><button class="btn secondary" data-action="cal-prev" style="padding:6px 10px;min-height:36px">‹</button>
       <b>${esc(month)}</b>
       <button class="btn secondary" data-action="cal-next" style="padding:6px 10px;min-height:36px">›</button></span></div>
@@ -498,6 +545,7 @@ function renderAdmin() {
         <button class="btn secondary" data-action="duty-set" style="padding:4px 8px;min-height:30px">指派值日</button>
         <button class="btn secondary" data-action="duty-clear" style="padding:4px 8px;min-height:30px">清除今日值日</button></p>
       <div class="row"><input id="day-pick" type="date" class="field" value="${esc(d.date)}" style="flex:1;margin:0"><button class="btn secondary" data-action="day-summary">查詢該日彙總</button></div>
+      <p><b>全班錢包總餘額：${money(d.totalWalletBalance)}</b> <span class="muted">（${esc(d.nonzeroWalletCount ?? 0)} / ${esc(d.walletAccountCount ?? 0)} 個帳號有餘額）</span></p>
       <p class="muted">訂單 ${esc(d.totalOrders)} 筆 · 總額 ${money(d.totalAmount)} · 已付 ${money(d.paidAmount)} · 未結 ${money(d.outstandingAmount)} · 已取餐 ${esc(d.pickedUp)} 人</p>
       ${(d.byStore || []).map((b) => `<p>${esc(b.storeName)}：${esc(b.count)} 筆 · ${money(b.totalAmount)}</p>`).join('')}
       <h3>未繳清名單</h3>${(d.unpaidDebtors || []).slice(0, 10).map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無未繳。</p>'}
@@ -552,6 +600,7 @@ function renderAdmin() {
         <button class="btn secondary" data-action="ai-scan-menu" data-store="${esc(st.storeId)}">AI 拍照辨識新增</button></div></div>`).join('')}</div>`;
   } else if (t === 'users' && state.admin.users) {
     body = `<div class="card"><h2>帳號管理</h2>
+      <p><b>全班錢包總餘額：${money(state.admin.users.totalWalletBalance)}</b> <span class="muted">（${esc(state.admin.users.nonzeroWalletCount ?? 0)} / ${esc(state.admin.users.walletAccountCount ?? 0)} 個帳號有餘額）</span></p>
       <div class="row"><input id="nu-no" class="field" placeholder="座號" style="flex:1"><input id="nu-name" class="field" placeholder="姓名" style="flex:1"><input id="nu-pw" class="field" type="password" placeholder="初始密碼（至少 8 字元）" style="flex:1"><select id="nu-role" class="field" style="flex:1"><option value="Student">學生</option><option value="Teacher">師長</option><option value="Admin">管理員</option></select><button class="btn" data-action="add-user">新增帳號</button></div>
       <p class="muted">新增帳號時由管理員設定初始密碼；若要讓學生用預設密碼登入，可用「重設密碼」將其密碼重設為預設密碼 lunch1234（下次登入需重新設定）。</p>
       <table class="tbl"><tr><th>座號</th><th>姓名</th><th>角色</th><th>錢包</th><th></th></tr>

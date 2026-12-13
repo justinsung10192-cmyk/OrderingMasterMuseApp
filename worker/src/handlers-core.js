@@ -12,6 +12,7 @@ import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateSt
 import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, outstandingCents, stmt } from './db.js';
 import { createSession, destroySession, bumpAuthVersion, checkLoginLock, recordLoginFail, clearLoginFails, createPassword, verifyPassword, DEFAULT_PASSWORD } from './auth.js';
 import { settleOrder, refundOrder, topUp, settleCash, withConflictRetry } from './money.js';
+import { loadAnnualReportFull, computeDynamicAnnualReportFull } from './annual-report.js';
 
 const CLASS_ID = 'demo';
 const VOTES_PER_WEEK = 3; // 預設值；實際上限讀 classes.votes_per_week（管理設定）
@@ -116,6 +117,18 @@ export const coreActions = {
     const [classRow, announcement] = await Promise.all([getClass(ctx.db, ctx.classId), getSetting(ctx.db, ctx.classId, 'announcement', '')]);
     return { user: publicUser(ctx.user), isAdmin: ctx.user.role === 'Admin', pureBalanceMode: Boolean(classRow.pure_balance_mode), announcement };
   },
+  // 本人年度訂餐報告：user 一律取登入身分，忽略前端傳入的 userId（防越權偷看）。
+  // 有 year：該年快照優先，無快照由現有 orders 動態計算；無 year：最新快照，無快照動態計算今年。
+  async getAnnualReport(data, ctx) {
+    let year = null;
+    if (data.year !== undefined && data.year !== null && data.year !== '') {
+      year = reqInt(data.year, 2000, 2100, '年度');
+    }
+    const snapshot = await loadAnnualReportFull(ctx.db, ctx.classId, ctx.user.id, year);
+    if (snapshot) return snapshot;
+    const targetYear = year || Number(taipeiDateString().slice(0, 4));
+    return computeDynamicAnnualReportFull(ctx.db, ctx.classId, ctx.user.id, targetYear);
+  },
   async getBootstrap(_data, ctx) {
     const user = ctx.user, classId = user.class_id;
     const classRow = await getClass(ctx.db, classId);
@@ -124,7 +137,7 @@ export const coreActions = {
     const today = taipeiDateString();
     const from = new Date(today + 'T00:00:00Z'); from.setUTCDate(from.getUTCDate() - 7);
     const to = new Date(today + 'T00:00:00Z'); to.setUTCDate(to.getUTCDate() + 21);
-    const [sessions, myOrders, stores, myVotes, allVotes, holidays, announcement] = await Promise.all([
+    const [sessions, myOrders, stores, myVotes, allVotes, holidays, announcement, annualReport] = await Promise.all([
       qAll(ctx.db, `SELECT s.*, st.name AS store_name FROM sessions s JOIN stores st ON st.id = s.store_id WHERE s.class_id = ? AND s.is_deleted = 0 AND s.order_date >= ? AND s.order_date <= ? ORDER BY s.order_date ASC, s.cutoff_at ASC LIMIT 200`, [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
       // CROSS JOIN 固定由日期窗內場次驅動（每場次以 unique index 查本人訂單）；
       // 原寫法 planner 改掃本人全部歷史訂單，三學年資料實測 4.1ms -> 0.3ms。
@@ -134,12 +147,14 @@ export const coreActions = {
       qAll(ctx.db, 'SELECT store_id FROM votes WHERE class_id = ? AND week_label = ?', [classId, voteWeek]),
       qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date <= ?', [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
       getSetting(ctx.db, classId, 'announcement', ''),
+      // 本人最新年度報告快照（公布欄顯示）；無快照時 null，前端改呼叫 getAnnualReport 動態計算
+      loadAnnualReportFull(ctx.db, classId, user.id),
     ]);
     // 單一查詢取場次菜單（舊系統 getBootstrap 不含菜單；場次詳情另由 getSession 取）
     const tally = {};
     for (const v of allVotes) tally[String(v.store_id)] = (tally[String(v.store_id)] || 0) + 1;
     return {
-      user: publicUser(user), isAdmin: user.role === 'Admin', pureBalanceMode, announcement,
+      user: publicUser(user), isAdmin: user.role === 'Admin', pureBalanceMode, announcement, annualReport,
       sessions: sessions.map((s) => ({ sessionId: s.id, storeId: s.store_id, storeName: s.store_name, orderDate: s.order_date, cutoffTime: s.cutoff_iso, weekLabel: s.week_label, isOpen: Boolean(s.is_open), isTreat: Boolean(s.is_treat), treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents) })),
       orders: myOrders.map(publicOrder),
       stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active) })),

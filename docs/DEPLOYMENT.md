@@ -131,3 +131,20 @@
   排除備份檔、轉換備份、node_modules、.wrangler、圖示 PNG、任何金鑰）；
   Pages 自動部署 `8d29ddab`（commit 466b45aa，production，success）；
   Worker 部署 ID `1ed75d9971f44fa08783680afe302fbe`。
+
+## 清零匯入＋總餘額＋年度報告同步（2026-12-13）
+
+- D1：先套 `migrations/0005_annual_reports.sql`（user_annual_reports 彙總快照表），
+  再以 D1 import 端點匯入清零版資料（2661 句）：users 39、stores 48、menu_items 2036、
+  sessions 225、年度報告 39 份；orders/transactions/custom_debts/verification_records 全 0，
+  錢包合計 0。匯入前備份與 Time Travel bookmark 存本機 migration/backups/（不推 GitHub）。
+  詳見 docs/MIGRATION.md「正式匯入完成」。
+- Worker：新增全班錢包總餘額（adminGetDashboard/adminListUsers SQL 聚合）與
+  getAnnualReport（本人報告＋排名＋Top 5 排行榜；bootstrap 附最新快照）。
+  上傳保留 plain_text vars、keep_bindings secret_text（VAPID）、Cron `0 * * * *`。
+- Pages：登入後公布欄卡片（公告＋本人年度報告，展開含每月圖表/排名/排行榜）；
+  管理員總覽與帳號頁顯示全班錢包總餘額。sw.js 快取 `ordering-master-v4` → `v5`。
+- 本機測試：validate 130 通過 1 失敗（既有週日跨週「整週截止」日期相依問題）、
+  test-annual-report 14/14、security 45/46（1 失敗為重跑請假重複申請的測試隔離問題，
+  與本次改動無關）、本機完整演練（migrations 0001–0005＋種子＋清零匯入）逐表吻合、
+  FK check 0 違規。
