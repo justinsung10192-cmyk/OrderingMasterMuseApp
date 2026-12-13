@@ -21,7 +21,7 @@ function check(name, cond, extra = '') {
   else { fail++; failures.push(name); console.log(`  FAIL ${name} ${extra}`); }
 }
 async function gas(action, data = {}, token = '') {
-  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token }) });
+  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ action, data, token }) });
   const j = await res.json().catch(() => ({}));
   return { status: res.status, ...j };
 }
@@ -87,7 +87,7 @@ DELETE FROM custom_debts WHERE class_id='demo' AND (creditor_id IN (SELECT id FR
 async function main() {
   console.log('== 訂餐系統 v1 功能測試 ==');
   console.log(`API: ${BASE}（本機 wrangler dev + 本地 D1）`);
-  const health = await fetch(`${BASE}/api/health`).then((r) => r.json()).catch(() => null);
+  const health = await fetch(`${BASE}/api/health`, { headers: { Connection: 'close' } }).then((r) => r.json()).catch(() => null);
   check('health 端點', health?.ok === true, JSON.stringify(health));
   if (!health?.ok) { console.log('Worker 未啟動：請先跑 npx wrangler dev。'); process.exit(2); }
   console.log('-- 重設測試資料（本地 D1）--');
@@ -238,11 +238,13 @@ async function main() {
   stu01 = setup01b.token;
 
   console.log('-- 整週截止（每天同一時分）--');
-  const d1 = taipeiToday(1), d2 = taipeiToday(2);
-  await must('adminSaveSession', { storeId: storeA.storeId, orderDate: d1, cutoffTime: '23:59' }, adminToken, '新增明日場次');
-  await must('adminSaveSession', { storeId: storeA.storeId, orderDate: d2, cutoffTime: '23:59' }, adminToken, '新增後日場次');
-  await must('adminSetWeekCutoff', { weekLabel, cutoffTime: '10:00' }, adminToken, '整週改截止 10:00');
-  const sched2 = await must('adminGetWeekSchedule', { weekLabel }, adminToken, '再查本週排程');
+  const daysToNextMonday = 7 - ((new Date(taipeiToday() + 'T00:00:00Z').getUTCDay() + 6) % 7);
+  const d1 = taipeiToday(daysToNextMonday), d2 = taipeiToday(daysToNextMonday + 1);
+  const cutoffWeekLabel = weekLabelOf(d1);
+  await must('adminSaveSession', { storeId: storeA.storeId, orderDate: d1, cutoffTime: '23:59' }, adminToken, '新增下週一場次');
+  await must('adminSaveSession', { storeId: storeA.storeId, orderDate: d2, cutoffTime: '23:59' }, adminToken, '新增下週二場次');
+  await must('adminSetWeekCutoff', { weekLabel: cutoffWeekLabel, cutoffTime: '10:00' }, adminToken, '整週改截止 10:00');
+  const sched2 = await must('adminGetWeekSchedule', { weekLabel: cutoffWeekLabel }, adminToken, '再查下週排程');
   const cutoffs = (sched2.sessions || []).filter((x) => x.orderDate === d1 || x.orderDate === d2).map((x) => ({ d: x.orderDate, h: taipeiHourOf(x.cutoffTime) }));
   check('整週截止：每天都是台北 10:00', cutoffs.length === 2 && cutoffs.every((c) => c.h === 10), JSON.stringify(cutoffs));
 

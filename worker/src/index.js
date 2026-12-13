@@ -195,7 +195,7 @@ async function runCron(env) {
   //    尚未產生的場次補產生（放假除外、已有場次不重複、is_open=1、start_notice_sent=1）。
   //    邏輯對照 adminSaveRecurring 的展開迴圈；不依賴 VAPID，每小時都跑。
   try {
-    const recurring = await qAll(db, 'SELECT * FROM recurring_menu WHERE is_active = 1');
+    const recurring = await qAll(db, 'SELECT r.* FROM recurring_menu r JOIN stores st ON st.class_id = r.class_id AND st.id = r.store_id WHERE r.is_active = 1 AND st.is_deleted = 0');
     if (recurring.length) {
       const holidays = await qAll(db, 'SELECT class_id, holiday_date FROM holidays WHERE holiday_date >= ?', [taipeiDateString(now)]);
       const holidaySet = new Set(holidays.map((h) => `${h.class_id}:${h.holiday_date}`));
@@ -208,7 +208,7 @@ async function runCron(env) {
           const dateStr = d.toISOString().slice(0, 10);
           if (holidaySet.has(`${rec.class_id}:${dateStr}`)) continue;
           const cutoffMs = taipeiLocalToMs(dateStr, cutoffTime);
-          if (!cutoffMs) continue;
+          if (!cutoffMs || cutoffMs <= now) continue;
           // 單句 INSERT ... WHERE NOT EXISTS 原子防重複（check-then-insert 有競態）
           const ins = await qRun(db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
             SELECT ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?

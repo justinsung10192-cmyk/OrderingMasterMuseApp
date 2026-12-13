@@ -129,7 +129,7 @@ export const adminActions = {
     const orderDate = reqStr(data.orderDate, 10);
     if (!isValidDateStr(orderDate)) throw appError('INVALID_INPUT', '請選擇訂餐日期。');
     if (orderDate < taipeiDateString()) throw appError('INVALID_INPUT', '訂餐日期不可為過去日期。');
-    const cutoffMs = cutoffMsForDate(orderDate, data.cutoffTime);
+    const cutoffMs = cutoffMsForDate(orderDate, data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
     if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止時間（HH:mm）。');
     if (taipeiDateString(cutoffMs) !== orderDate) throw appError('INVALID_INPUT', '截止時間須在訂餐日當天。');
     const isTreat = reqBool(data.isTreat, false, '請客設定');
@@ -137,11 +137,11 @@ export const adminActions = {
     if (isTreat) treatCapCents = reqMoney(data.treatCap, { name: '請客金額上限' });
     const weekLabel = weekLabelOf(orderDate);
     if (data.sessionId) {
-      const existing = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ?', [reqId(data.sessionId), ctx.classId]);
+      const existing = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
       if (!existing) throw appError('NOT_FOUND', '場次不存在。');
       await qRun(ctx.db, 'UPDATE sessions SET store_id = ?, order_date = ?, cutoff_at = ?, cutoff_iso = ?, week_label = ?, is_treat = ?, treat_cap_cents = ?, updated_at = ? WHERE id = ?', [store.id, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabel, isTreat ? 1 : 0, treatCapCents, nowMs(), existing.id]);
       await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveSession', 'session', existing.id, { orderDate });
-      return { ok: true, sessionId: existing.id };
+      return { ok: true, sessionId: existing.id, orderDate, weekLabel, autoOpen: Boolean(existing.is_open), isOpen: Boolean(existing.is_open), cutoffPassed: cutoffMs <= nowMs() };
     }
     const weekOpen = await qOne(ctx.db, 'SELECT COUNT(*) AS c FROM sessions WHERE class_id = ? AND week_label = ? AND is_open = 1 AND is_deleted = 0', [ctx.classId, weekLabel]);
     const autoOpen = Number(weekOpen?.c || 0) > 0;
@@ -149,14 +149,14 @@ export const adminActions = {
     await qRun(ctx.db, 'INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)',
       [id, ctx.classId, store.id, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabel, autoOpen ? 1 : 0, isTreat ? 1 : 0, treatCapCents, autoOpen ? 1 : 0, nowMs(), nowMs()]);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveSession', 'session', id, { orderDate, autoOpen });
-    return { ok: true, sessionId: id, autoOpen };
+    return { ok: true, sessionId: id, orderDate, weekLabel, autoOpen, isOpen: autoOpen, cutoffPassed: cutoffMs <= nowMs() };
   },
   async adminSetWeekCutoff(data, ctx) {
     const weekLabel = reqStr(data.weekLabel, 12);
     if (!/^\d{4}-W\d{1,2}$/.test(weekLabel)) throw appError('INVALID_INPUT', '週別格式不正確。');
     // 修正舊系統 bug（後端審計 C6）：舊版把「同一個絕對時間戳」套到整週場次，
     // 週一 10:00 的截止會讓週日場次在週一就截止。新版改為「每天同一時分」分別計算。
-    const hhmm = reqTime(data.cutoffTime);
+    const hhmm = reqTime(data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
     if (!hhmm) throw appError('INVALID_INPUT', '請輸入截止時間（HH:mm）。');
     const sessions = await qAll(ctx.db, 'SELECT id, order_date FROM sessions WHERE class_id = ? AND week_label = ? AND is_deleted = 0', [ctx.classId, weekLabel]);
     let updated = 0;
@@ -170,7 +170,7 @@ export const adminActions = {
   async adminUpdateSessionCutoff(data, ctx) {
     const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ?', [reqId(data.sessionId), ctx.classId]);
     if (!session) throw appError('NOT_FOUND', '場次不存在。');
-    const cutoffMs = cutoffMsForDate(session.order_date, data.cutoffTime);
+    const cutoffMs = cutoffMsForDate(session.order_date, data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
     if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止時間（HH:mm）。');
     if (cutoffMs <= nowMs()) throw appError('INVALID_INPUT', '截止時間不可設為過去。');
     await qRun(ctx.db, 'UPDATE sessions SET cutoff_at = ?, cutoff_iso = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ?', [cutoffMs, new Date(cutoffMs).toISOString(), nowMs(), session.id]);
@@ -256,7 +256,7 @@ export const adminActions = {
     if (!store) throw appError('NOT_FOUND', '店家不存在。');
     const enabled = reqBool(data.enabled, true, '固定店家開關');
     if (enabled) {
-      const cutoffTime = reqTime(data.cutoffTime);
+      const cutoffTime = reqTime(data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
       if (!cutoffTime) throw appError('INVALID_INPUT', '請選擇每天截止時間。');
       await qRun(ctx.db, `INSERT INTO recurring_menu (id, class_id, store_id, cutoff_time, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?) ON CONFLICT(class_id, store_id) DO UPDATE SET cutoff_time = excluded.cutoff_time, is_active = 1, updated_at = excluded.updated_at`, [uuid(), ctx.classId, store.id, cutoffTime, nowMs(), nowMs()]);
       // 展開未來 14 天場次（放假除外、已有場次不重複）
@@ -269,6 +269,7 @@ export const adminActions = {
         const dateStr = d.toISOString().slice(0, 10);
         if (holidaySet.has(dateStr)) continue;
         const cutoffMs = taipeiLocalToMs(dateStr, cutoffTime);
+        if (cutoffMs <= nowMs()) continue;
         const ins = await qRun(ctx.db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
           SELECT ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?
           WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0)`,

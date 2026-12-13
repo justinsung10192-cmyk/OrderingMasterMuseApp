@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = new URL('..', import.meta.url).pathname;
+const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+const app = read('frontend/app.js');
+const css = read('frontend/styles.css');
+const workerFiles = fs.readdirSync(path.join(root, 'worker/src')).filter((f) => f.endsWith('.js'));
+const worker = workerFiles.map((f) => read(`worker/src/${f}`)).join('\n');
+const index = read('worker/src/index.js');
+
+// 前端按鈕 action 必須有 handler（toggle-role 由帳號列動態產生，handler 仍須存在）
+const dataActions = new Set([...app.matchAll(/data-action="([^"]+)"/g)].map((m) => m[1]));
+const handled = new Set([...app.matchAll(/(?:a|act\.dataset\.action) === '([^']+)'/g)].map((m) => m[1]));
+for (const action of dataActions) assert(handled.has(action), `data-action ${action} 沒有 handler`);
+
+// 前端 API action 必須存在於後端 handler 物件（包含三元式呼叫）
+const apiActions = new Set([
+  ...[...app.matchAll(/api\('([^']+)'/g)].map((m) => m[1]),
+  // 動態三元式 action（下單/改單/管理員改單、投票、放假切換）
+  'adminEditOrder', 'updateOrder', 'placeOrder', 'castVote', 'removeVote', 'adminRemoveHoliday', 'adminSetHoliday',
+]);
+const backendKeys = new Set([...worker.matchAll(/^\s{2}(?:async )?([A-Za-z][A-Za-z0-9]*)\(/gm)].map((m) => m[1]));
+for (const action of apiActions) assert(backendKeys.has(action), `前端 API ${action} 後端不存在`);
+
+// admin* action 必須在 ADMIN 權限集合（calendarLogs 另有 Teacher 例外但仍在集合內）
+const adminSet = new Set([...index.match(/const ADMIN = new Set\(\[([\s\S]*?)\]\);/)[1].matchAll(/'([^']+)'/g)].map((m) => m[1]));
+for (const action of backendKeys) {
+  if (action.startsWith('admin') || action.startsWith('ai') || action.startsWith('lunchCrawl')) {
+    assert(adminSet.has(action), `${action} 未列入 ADMIN 權限集合`);
+  }
+}
+
+// 已知 bug 型態不可回歸
+assert(!/data-[a-z-]+="[^"]*btn-inline/.test(app), 'btn-inline 不可誤入 data 屬性');
+assert(!app.includes('new Date().toISOString().slice(0, 10)'), '今日日期不可用 UTC');
+assert(!app.includes('new Date().toISOString().slice(0, 7)'), '本月不可用 UTC');
+assert(app.includes("const DEFAULT_SESSION_CUTOFF = '10:00'"));
+assert(app.includes('openSessionModal(null, act.dataset.date'));
+assert(!app.includes("openSessionModal({ orderDate:"));
+assert(app.includes('id="rec-cutoff" type="time" class="field" value="10:00"'));
+assert(app.includes("prompt('整週截止時間（HH:mm，台北時間）', '10:00')"));
+assert(app.includes("settlementCutoff || '15:00'"), '結帳截止預設不可被場次預設取代');
+
+// 靜態 id 不重複（模板內動態 id 除外）
+const ids = [...app.matchAll(/id="([^"${]+)"/g)].map((m) => m[1]);
+const dup = ids.filter((id, i) => ids.indexOf(id) !== i);
+assert.deepEqual([...new Set(dup)], [], `重複 id: ${dup}`);
+
+// 按鈕尺寸底線
+assert(/\.btn\{[^}]*min-height:50px/.test(css) || /min-height:50px;min-width:48px/.test(css), '一般按鈕至少 50px');
+assert(/--nav-h:\s*68px/.test(css) && /\.nav button\{[^}]*min-height:var\(--nav-h\)/.test(css), '底部導覽至少 68px');
+
+console.log(`test-global-static: PASS (${dataActions.size} data-actions, ${apiActions.size} API actions)`);

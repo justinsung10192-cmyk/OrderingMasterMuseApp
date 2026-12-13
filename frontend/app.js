@@ -18,6 +18,11 @@ const $ = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => [...(r || document).querySelectorAll(s)];
 const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const money = (n) => '$' + (Math.round(Number(n || 0) * 100) / 100).toLocaleString('zh-Hant-TW');
+function formatTaipeiDateTime(value, options = {}) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('zh-Hant-TW', { timeZone: 'Asia/Taipei', hourCycle: 'h23', ...options }).format(d);
+}
 const state = {
   token: (() => { try { return localStorage.getItem('meal.token') || ''; } catch (_) { return ''; } })(),
   user: null, boot: null, view: 'order', adminTab: 'dashboard',
@@ -150,7 +155,7 @@ async function navigate(view) {
   const loadErr = (e) => { toast(`載入失敗：${e.message}（可切換分頁或按重新整理重試）`); return null; };
   if (view === 'vote') { if (!state.votes) state.votes = await api('getVotes').catch(loadErr); state.myRecos = await api('listRecommendations').catch(() => ({ recommendations: [] })); }
   if (view === 'wallet') { if (!state.wallet) state.wallet = await api('getWalletHistory').catch(loadErr); state.debts = await api('debtList').catch(() => ({ debts: [] })); }
-  if (view === 'calendar') { state.calMonth = state.calMonth || new Date().toISOString().slice(0, 7); state.calendar = await api('calendarList', { month: state.calMonth }).catch(loadErr); state.myLeaves = await api('listLeave').catch(() => ({ leaves: [] })); }
+  if (view === 'calendar') { state.calMonth = state.calMonth || taipeiToday().slice(0, 7); state.calendar = await api('calendarList', { month: state.calMonth }).catch(loadErr); state.myLeaves = await api('listLeave').catch(() => ({ leaves: [] })); }
   if (view === 'settings') { await refreshPushState(); if (!state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || []; }
   if (view === 'admin') await loadAdminTab(state.adminTab);
   render();
@@ -282,7 +287,7 @@ function renderOrder() {
     const isHoliday = holidays.has(s.orderDate);
     return `<button class="session" data-session="${esc(s.sessionId)}">
       <div class="row space"><span class="store">${esc(s.storeName)}</span><span>${mine ? '<span class="badge">已訂</span> ' : ''}${s.isTreat ? '<span class="badge warn">請客</span> ' : ''}${isHoliday ? '<span class="badge bad">放假？</span>' : ''}</span></div>
-      <div class="meta">${esc(s.orderDate)} · 截止 ${esc(new Date(s.cutoffTime).toLocaleString('zh-Hant-TW', { hour: '2-digit', minute: '2-digit' }))} · <span data-cd="${new Date(s.cutoffTime).getTime()}"></span>${mine ? ' · ' + esc(mine.itemName || '') + ' · ' + money(mine.totalPrice) + ' · ' + esc(mine.paymentStatus) : ''}</div>
+      <div class="meta">${esc(s.orderDate)} · 截止 ${esc(formatTaipeiDateTime(s.cutoffTime, { hour: '2-digit', minute: '2-digit' }))} · <span data-cd="${new Date(s.cutoffTime).getTime()}"></span>${mine ? ' · ' + esc(mine.itemName || '') + ' · ' + money(mine.totalPrice) + ' · ' + esc(mine.paymentStatus) : ''}</div>
     </button>`;
   };
   const weekday = (d) => ['日', '一', '二', '三', '四', '五', '六'][new Date(d + 'T00:00:00Z').getUTCDay()];
@@ -332,7 +337,7 @@ async function openSession(sessionId, adminSeat) {
     let total = 0;
     for (const [id, sel] of Object.entries(draft)) total += itemTotal(byId.get(id), sel);
     openModal(`<h2>${esc(detail.storeName)} · ${esc(detail.orderDate)}</h2>
-    <p class="muted">截止：${esc(new Date(detail.cutoffTime).toLocaleString('zh-Hant-TW'))}${detail.isTreat ? ' · 請客場次（每人免費上限 ' + money(detail.treatCap) + '，剩餘 ' + money(detail.treatRemaining) + '）' : ''}</p>
+    <p class="muted">截止：${esc(formatTaipeiDateTime(detail.cutoffTime, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))}${detail.isTreat ? ' · 請客場次（每人免費上限 ' + money(detail.treatCap) + '，剩餘 ' + money(detail.treatRemaining) + '）' : ''}</p>
     ${menu.map((m) => {
       const sel = draft[m.itemId] || { quantity: 0, optionIndexes: [] };
       const groups = requiredGroups(m);
@@ -403,7 +408,7 @@ function renderVote() {
 /* ---------- 錢包 / QR ---------- */
 function renderWallet() {
   const w = state.wallet;
-  const rows = (w?.transactions || []).map((t) => `<tr><td>${esc(new Date(t.timestamp).toLocaleString('zh-Hant-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))}</td><td>${esc(t.type)}${t.note ? ' · ' + esc(t.note) : ''}</td><td style="text-align:right">${money(t.amount)}</td></tr>`).join('');
+  const rows = (w?.transactions || []).map((t) => `<tr><td>${esc(formatTaipeiDateTime(t.timestamp, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))}</td><td>${esc(t.type)}${t.note ? ' · ' + esc(t.note) : ''}</td><td style="text-align:right">${money(t.amount)}</td></tr>`).join('');
   return `<div class="card"><h2>我的錢包</h2><p>目前餘額 <b style="font-size:22px">${money(state.user?.walletBalance)}</b>${w?.cashUnpaid ? ` · 尚欠現金 <b style="color:#b91c1c">${money(w.cashUnpaid)}</b>` : ''}</p>
     <p class="muted">儲值與現金結帳請找管理員，或出示下方繳費 QR。</p>
     <div class="row"><button class="btn" data-action="show-qr-pay">繳費 QR</button><button class="btn secondary" data-action="show-qr-pickup">取餐 QR</button></div></div>
@@ -425,7 +430,7 @@ async function showMyQr(type) {
     <div class="qrbox" id="my-qr"><p class="muted">QR 載入中…</p></div>
     <p class="muted" style="text-align:center">或報 4 位 PIN：</p>
     <p class="pin">${esc(r.pin)}</p>
-    <p class="small" style="text-align:center">到期：${esc(new Date(r.expiresAt).toLocaleTimeString('zh-Hant-TW'))}</p>
+    <p class="small" style="text-align:center">到期：${esc(formatTaipeiDateTime(r.expiresAt, { hour: '2-digit', minute: '2-digit', second: '2-digit' }))}</p>
     <button class="btn secondary block" data-close-btn>關閉</button>`);
   try {
     await loadScript('https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js');
@@ -441,7 +446,7 @@ function readFileBase64(file) {
 }
 function openCalendarEventModal(ev) {
   const isNew = !ev;
-  const d = ev?.eventDate || state.calDate || new Date().toISOString().slice(0, 10);
+  const d = ev?.eventDate || state.calDate || taipeiToday();
   openModal(`<h2>${isNew ? '新增事件' : '編輯事件'}</h2>
     <label class="lbl">日期</label><input id="cal-ev-date" type="date" class="field" value="${esc(d)}">
     <label class="lbl">標題</label><input id="cal-ev-title" class="field" maxlength="100" value="${esc(ev?.title || '')}">
@@ -459,8 +464,8 @@ function openCalendarEventModal(ev) {
 }
 function renderCalendar() {
   const evs = state.calendar?.events || [];
-  const month = state.calMonth || new Date().toISOString().slice(0, 7);
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const month = state.calMonth || taipeiToday().slice(0, 7);
+  const todayStr = taipeiToday();
   const byDate = new Map();
   for (const e of evs) { if (!byDate.has(e.eventDate)) byDate.set(e.eventDate, []); byDate.get(e.eventDate).push(e); }
   // 月曆格
@@ -493,7 +498,7 @@ function renderCalendar() {
     <div class="row"><button class="btn" data-action="cal-add">新增事件</button>
     ${state.user?.role === 'Admin' ? '<button class="btn secondary" data-action="cal-ai">AI 辨識圖片新增</button>' : ''}
     <button class="btn secondary" data-action="cal-logs">${state.calShowLogs ? '隱藏異動紀錄' : '異動紀錄'}</button></div>
-    ${state.calShowLogs ? `<div style="margin-top:8px">${(state.calLogs?.logs || []).map((l) => `<p class="small">${esc(new Date(l.createdAt).toLocaleString('zh-Hant-TW'))} · ${esc(l.action)} · ${esc(l.detail || '')}</p>`).join('') || '<p class="muted">尚無異動紀錄。</p>'}</div>` : ''}</div>
+    ${state.calShowLogs ? `<div style="margin-top:8px">${(state.calLogs?.logs || []).map((l) => `<p class="small">${esc(formatTaipeiDateTime(l.createdAt, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))} · ${esc(l.action)} · ${esc(l.detail || '')}</p>`).join('') || '<p class="muted">尚無異動紀錄。</p>'}</div>` : ''}</div>
   ${state.user?.role === 'Teacher' ? '' : `<div class="card"><h2>請假</h2>
     <p class="muted">請假需於當日 09:00 前申請；核准後當日訂單自動取消退費。</p>
     <button class="btn secondary" data-action="leave">申請請假</button>
@@ -608,24 +613,83 @@ function renderSettings() {
 }
 
 /* ---------- 管理員：場次／品項編輯 Modal ---------- */
-function openSessionModal(session) {
+const DEFAULT_SESSION_CUTOFF = '10:00';
+function taipeiToday() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+function taipeiNowHHmm() {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
+}
+function formatTaipeiHHmm(value) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return DEFAULT_SESSION_CUTOFF;
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+}
+function isRealDateStr(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+  const d = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+function mondayOfWeekLabel(weekLabel) {
+  const m = /^(\d{4})-W(\d{1,2})$/.exec(String(weekLabel || ''));
+  if (!m) return '';
+  const year = Number(m[1]);
+  const jan1 = new Date(Date.UTC(year, 0, 1));
+  const jan1Day = jan1.getUTCDay();
+  const firstMonday = new Date(jan1);
+  firstMonday.setUTCDate(jan1.getDate() + (jan1Day === 0 ? 1 : jan1Day === 1 ? 0 : 8 - jan1Day));
+  firstMonday.setUTCDate(firstMonday.getUTCDate() + (Number(m[2]) - 1) * 7);
+  return firstMonday.toISOString().slice(0, 10);
+}
+function defaultNewSessionDate(presetDate) {
+  if (isRealDateStr(presetDate)) return presetDate;
+  const today = taipeiToday();
+  const monday = mondayOfWeekLabel(state.admin.schedule?.weekLabel || state.admin.scheduleWeek);
+  return monday && monday > today ? monday : today;
+}
+function openSessionModal(session = null, presetDate = '') {
   const stores = (state.admin.schedule?.stores || []).filter((x) => !x.isDeleted);
-  const isNew = !session;
-  const cutoff = session ? new Date(session.cutoffTime).toLocaleTimeString('zh-Hant-TW', { hour: '2-digit', minute: '2-digit', hour12: false }) : '15:00';
+  const isNew = !session?.sessionId;
+  const orderDate = isNew ? defaultNewSessionDate(presetDate) : session.orderDate;
+  const cutoff = isNew ? DEFAULT_SESSION_CUTOFF : formatTaipeiHHmm(session.cutoffTime);
   openModal(`<h2>${isNew ? '新增場次' : '編輯場次'}</h2>
-    <label class="lbl">店家</label><select id="sm-store" class="field">${stores.map((s) => `<option value="${esc(s.storeId)}" ${session?.storeId === s.storeId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
-    <label class="lbl">日期</label><input id="sm-date" type="date" class="field" value="${esc(session?.orderDate || new Date().toISOString().slice(0, 10))}">
-    <label class="lbl">截止時間（HH:mm）</label><input id="sm-cutoff" class="field" value="${esc(cutoff)}">
+    ${stores.length ? '' : '<p class="status-pill warn">目前沒有可用的店家，請先到「菜單」新增店家。</p>'}
+    <label class="lbl">店家</label><select id="sm-store" class="field" ${stores.length ? '' : 'disabled'}>${stores.map((s) => `<option value="${esc(s.storeId)}" ${session?.storeId === s.storeId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
+    <label class="lbl">日期</label><input id="sm-date" type="date" class="field" min="${esc(taipeiToday())}" value="${esc(orderDate)}">
+    <label class="lbl">截止時間（訂餐日當天，台北時間）</label><input id="sm-cutoff" type="time" class="field" value="${esc(cutoff)}">
+    <p class="muted">預設為訂餐日當天早上 10:00，可自行修改。</p>
     <label class="row small"><input type="checkbox" id="sm-treat" ${session?.isTreat ? 'checked' : ''}> 請客場次</label>
-    <label class="lbl">每人免費上限（元，請客時必填）</label><input id="sm-cap" class="field" inputmode="numeric" value="${esc(session?.treatCap || '')}">
-    <button class="btn block" id="btn-sm-go">儲存</button>
+    <label class="lbl">每人免費上限（元，請客時必填）</label><input id="sm-cap" type="number" min="1" step="1" class="field" inputmode="numeric" value="${esc(session?.treatCap || '')}">
+    <button class="btn block cta" id="btn-sm-go" ${stores.length ? '' : 'disabled'}>${isNew ? '新增場次' : '儲存變更'}</button>
     <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
   $('#btn-sm-go').onclick = async () => {
+    const btn = $('#btn-sm-go');
+    if (btn.disabled) return;
+    const storeId = $('#sm-store').value;
+    const date = $('#sm-date').value;
+    const cutoffTime = $('#sm-cutoff').value.trim();
+    const isTreat = $('#sm-treat').checked;
+    const treatCap = isTreat ? Number($('#sm-cap').value) : 0;
+    if (!storeId) { toast('請先新增店家，再新增場次。'); return; }
+    if (!isRealDateStr(date)) { toast('請選擇正確的訂餐日期。'); return; }
+    if (date < taipeiToday()) { toast('訂餐日期不可為過去日期。'); return; }
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cutoffTime)) { toast('請輸入正確的截止時間（HH:mm）。'); return; }
+    if (isTreat && (!Number.isFinite(treatCap) || treatCap <= 0)) { toast('請客場次請填寫大於 0 的每人免費上限。'); return; }
+    if (date === taipeiToday() && cutoffTime <= taipeiNowHHmm() && !confirm(`截止時間 ${cutoffTime} 已過，學生將無法下單。仍要${isNew ? '新增' : '儲存'}嗎？`)) return;
+    btn.disabled = true;
+    btn.textContent = '儲存中…';
     try {
-      const isTreat = $('#sm-treat').checked;
-      await api('adminSaveSession', { sessionId: session?.sessionId, storeId: $('#sm-store').value, orderDate: $('#sm-date').value, cutoffTime: $('#sm-cutoff').value.trim(), isTreat, treatCap: isTreat ? Number($('#sm-cap').value) : 0 });
-      toast('場次已儲存。'); closeModal(); await loadAdminTab('schedule'); render();
-    } catch (e) { toast(e.message); }
+      const result = await api('adminSaveSession', { sessionId: isNew ? undefined : session.sessionId, storeId, orderDate: date, cutoffTime, isTreat, treatCap });
+      state.admin.scheduleWeek = result.weekLabel || isoWeekLabel(date);
+      closeModal();
+      await loadAdminTab('schedule');
+      render();
+      toast(isNew ? (result.autoOpen ? '場次已新增並開放訂餐。' : '場次已新增為草稿，請按「公布本週」後學生才能訂餐。') : '場次已更新。');
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = isNew ? '新增場次' : '儲存變更';
+      toast(e.message);
+    }
   };
 }
 function openItemEditor(item, storeId) {
@@ -675,7 +739,7 @@ async function loadAdminTab(tab) {
     else if (tab === 'settings') { state.admin.settings = await api('adminGetSettings'); state.admin.aiSettings = await api('aiGetSettings').catch(() => ({ loadError: true })); state.admin.changelogManage = await api('getChangelog').catch(() => ({ changelog: [] })); }
     else if (tab === 'leave') state.admin.leaves = await api('adminListLeave');
     else if (tab === 'reco') state.admin.reco = await api('listRecommendations').catch(() => ({ recommendations: [] }));
-    else if (tab === 'daily') { state.admin.daily = await api('adminGetDailyMenus', { month: state.admin.dailyMonth || new Date().toISOString().slice(0, 7) }); if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog'); }
+    else if (tab === 'daily') { state.admin.daily = await api('adminGetDailyMenus', { month: state.admin.dailyMonth || taipeiToday().slice(0, 7) }); if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog'); }
     else if (tab === 'activity') state.admin.activity = await api('adminGetActivityLog', { limit: 50 });
     else if (tab === 'treat') state.admin.treat = await api('adminGetTreatSessions');
   } catch (e) { toast(e.message); }
@@ -701,7 +765,7 @@ function renderAdmin() {
       <button class="btn secondary" data-action="export-orders-csv">匯出訂單 CSV</button>
       <button class="btn secondary" data-action="settle-week">週結算</button>
       <button class="btn secondary" data-action="admin-order">補單／改單</button></div>
-      <h3>今日訂單明細</h3>${(d.orders || []).slice(0, 20).map((o) => `<p class="small">${esc(o.seatNo)} ${esc(o.studentName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · ${esc(o.pickupStatus)} <button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)} btn-inline">取消</button></p>`).join('') || '<p class="muted">今日尚無訂單。</p>'}</div>
+      <h3>今日訂單明細</h3>${(d.orders || []).slice(0, 20).map((o) => `<p class="small">${esc(o.seatNo)} ${esc(o.studentName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · ${esc(o.pickupStatus)} <button class="btn danger btn-inline" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消</button></p>`).join('') || '<p class="muted">今日尚無訂單。</p>'}</div>
       <div class="card"><h2>備份</h2><p class="muted">匯出會分頁下載完整資料（每頁 500 筆），不截斷；密碼雜湊、PIN／QR 雜湊、AI 金鑰已剔除。</p><button class="btn secondary" data-action="export-backup">下載備份（JSON）</button>
       <p class="muted" style="margin-top:8px">還原備份請用離線遷移工具（tools/migration/import-supabase.mjs）先驗證再匯入；線上還原需在設定頁的「還原備份」區上傳備份檔並輸入確認碼。</p></div>`;
   } else if (t === 'schedule' && state.admin.schedule) {
@@ -718,17 +782,17 @@ function renderAdmin() {
       <button class="btn secondary" data-action="set-week-cutoff">整週改截止</button>
       <button class="btn secondary" data-action="add-session" data-date="">新增場次</button>
       ${dates.map((d) => `<div class="card" style="margin:8px 0"><b>${esc(d)}（${esc(byDate.get(d)[0].weekday)}）</b>${hol.has(d) ? ' <span class="badge bad">放假</span>' : ''}
-        ${byDate.get(d).map((x) => `<p>${esc(x.storeName)} · ${x.isOpen ? '開放中' : '草稿'} · 截止 ${esc(new Date(x.cutoffTime).toLocaleTimeString('zh-Hant-TW', { hour: '2-digit', minute: '2-digit' }))}${x.isTreat ? ` · 請客（上限 ${money(x.treatCap)}，已用 ${money(x.treatUsed)}）` : ''}
-          <button class="btn secondary" data-action="edit-session" data-id="${esc(x.sessionId)} btn-inline">編輯</button>
-          <button class="btn secondary" data-action="move-session" data-id="${esc(x.sessionId)} btn-inline">搬移日期</button>
-          ${x.isOpen ? `<button class="btn secondary" data-action="close-session" data-id="${esc(x.sessionId)} btn-inline">關閉</button>` : ''}
-          <button class="btn danger" data-action="del-session" data-id="${esc(x.sessionId)} btn-inline">刪除</button></p>`).join('')}
+        ${byDate.get(d).map((x) => `<p>${esc(x.storeName)} · ${x.isOpen ? '開放中' : '草稿'} · 截止 ${esc(formatTaipeiHHmm(x.cutoffTime))}${x.isTreat ? ` · 請客（上限 ${money(x.treatCap)}，已用 ${money(x.treatUsed)}）` : ''}
+          <button class="btn secondary btn-inline" data-action="edit-session" data-id="${esc(x.sessionId)}">編輯</button>
+          <button class="btn secondary btn-inline" data-action="move-session" data-id="${esc(x.sessionId)}">搬移日期</button>
+          ${x.isOpen ? `<button class="btn secondary btn-inline" data-action="close-session" data-id="${esc(x.sessionId)}">關閉</button>` : ''}
+          <button class="btn danger btn-inline" data-action="del-session" data-id="${esc(x.sessionId)}">刪除</button></p>`).join('')}
         <div class="row"><button class="btn secondary" data-action="add-session" data-date="${esc(d)}">在此日新增場次</button>
         <button class="btn secondary" data-action="set-holiday" data-date="${esc(d)}">${hol.has(d) ? '取消放假' : '設放假'}</button></div></div>`).join('') || '<p class="muted">本週尚無場次。</p>'}</div>
     <div class="card"><h2>每日固定店家</h2><p class="muted">設定後自動產生未來 14 天場次（放假除外），每小時自動補展開。</p>
-      ${(s.recurring || []).map((r) => `<p>${esc(r.storeName)} · 每天截止 ${esc(r.cutoffTime)} <button class="btn danger" data-action="recurring-off" data-store="${esc(r.storeId)} btn-inline">停用</button></p>`).join('') || '<p class="muted">目前沒有固定店家。</p>'}
+      ${(s.recurring || []).map((r) => `<p>${esc(r.storeName)} · 每天截止 ${esc(r.cutoffTime)} <button class="btn danger btn-inline" data-action="recurring-off" data-store="${esc(r.storeId)}">停用</button></p>`).join('') || '<p class="muted">目前沒有固定店家。</p>'}
       <div class="row"><select id="rec-store" class="field" style="flex:2;margin:0">${(s.stores || []).map((st) => `<option value="${esc(st.storeId)}">${esc(st.name)}</option>`).join('')}</select>
-      <input id="rec-cutoff" class="field" value="15:00" style="flex:1;margin:0" placeholder="HH:mm">
+      <input id="rec-cutoff" type="time" class="field" value="10:00" style="flex:1;margin:0" placeholder="HH:mm">
       <button class="btn" data-action="recurring-set">設為固定店家</button></div>
       <button class="btn danger" data-action="recurring-clear" style="margin-top:8px">取消全部固定店家（已排場次退款刪除）</button></div>`;
   } else if (t === 'menu' && state.admin.catalog) {
@@ -823,7 +887,7 @@ function renderAdmin() {
     body = `<div class="card"><h2>每日菜單（內訂）</h2>
       <div class="row"><input id="daily-month" type="month" class="field" value="${esc(state.admin.daily.month || '')}" style="flex:1;margin:0"><button class="btn secondary" data-action="daily-month-go">查詢月份</button></div>
       <p class="muted">${esc(state.admin.daily.month || '')} · 共 ${esc((state.admin.daily.items || []).length)} 筆</p>
-      ${dailyDates.map((d) => `<div class="card" style="margin:8px 0"><b>${esc(d)}</b> <button class="btn danger" data-action="del-daily-day" data-date="${esc(d)} btn-inline">刪除整日</button>
+      ${dailyDates.map((d) => `<div class="card" style="margin:8px 0"><b>${esc(d)}</b> <button class="btn danger btn-inline" data-action="del-daily-day" data-date="${esc(d)}">刪除整日</button>
         ${(state.admin.daily.items || []).filter((m) => m.menuDate === d).map((m) => `<p>${esc(stores.get(m.storeId) || '')}：${esc(m.name)} ${money(m.price)} <button class="btn danger" data-action="del-daily-item" data-id="${esc(m.itemId)}">刪除</button></p>`).join('')}</div>`).join('') || '<p class="muted">本月尚無每日菜單。</p>'}
       <div class="row"><button class="btn" data-action="ai-monthly">AI 辨識月菜單匯入</button>
       <button class="btn secondary" data-action="crawl-menu">合作社菜單爬蟲</button>
@@ -832,12 +896,12 @@ function renderAdmin() {
       <button class="btn danger" data-action="clear-daily">清除整月</button></div>`;
   } else if (t === 'activity' && state.admin.activity) {
     body = `<div class="card"><h2>歷程記錄</h2>
-      ${(state.admin.activity.logs || []).map((l) => `<p class="small">${esc(new Date(l.createdAt).toLocaleString('zh-Hant-TW'))} · ${esc(l.actionLabel || l.action)}${l.actorSeatNo ? ` · ${esc(l.actorSeatNo)} ${esc(l.actorName || '')}` : ''}${l.amount != null ? ` · ${money(l.amount)}` : ''}</p>`).join('') || '<p class="muted">尚無紀錄。</p>'}
+      ${(state.admin.activity.logs || []).map((l) => `<p class="small">${esc(formatTaipeiDateTime(l.createdAt, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))} · ${esc(l.actionLabel || l.action)}${l.actorSeatNo ? ` · ${esc(l.actorSeatNo)} ${esc(l.actorName || '')}` : ''}${l.amount != null ? ` · ${money(l.amount)}` : ''}</p>`).join('') || '<p class="muted">尚無紀錄。</p>'}
       <div class="row"><button class="btn secondary" data-action="activity-more">載入更多</button>
       <button class="btn secondary" data-action="export-activity">匯出 CSV</button></div></div>`;
   } else if (t === 'reco' && state.admin.reco) {
     body = `<div class="card"><h2>推薦店家</h2>
-      ${(state.admin.reco.recommendations || []).map((r) => `<p>${esc(r.storeName)}${r.note ? ` · ${esc(r.note)}` : ''} <span class="small">${esc(new Date(r.createdAt).toLocaleString('zh-Hant-TW'))}</span> <button class="btn danger" data-action="del-reco" data-id="${esc(r.id)} btn-inline">刪除</button></p>`).join('') || '<p class="muted">目前沒有推薦。</p>'}</div>`;
+      ${(state.admin.reco.recommendations || []).map((r) => `<p>${esc(r.storeName)}${r.note ? ` · ${esc(r.note)}` : ''} <span class="small">${esc(formatTaipeiDateTime(r.createdAt, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))}</span> <button class="btn danger btn-inline" data-action="del-reco" data-id="${esc(r.id)}">刪除</button></p>`).join('') || '<p class="muted">目前沒有推薦。</p>'}</div>`;
   } else if (t === 'treat' && state.admin.treat) {
     body = `<div class="card"><h2>請客場次</h2>
       ${(state.admin.treat.sessions || []).map((x) => `<p>${esc(x.orderDate)} · 每人免費上限 ${money(x.treatCap)} · 已用 ${money(x.treatUsed)}</p>`).join('') || '<p class="muted">目前沒有請客場次。</p>'}
@@ -874,7 +938,7 @@ function renderAdmin() {
       <button class="btn danger" data-action="clear-openai-key">清除 OpenAI 金鑰</button></div>
       <p class="small">Gemini 優先、OpenAI 備援；PDF 辨識（月菜單／合作社）需要 Gemini 金鑰。</p></div>
     <div class="card"><h2>更新日誌管理</h2>
-      ${logs.map((c) => `<p><b>${esc(c.version || '')}</b> ${esc(c.title)}${c.source === 'github' ? ' <span class="badge">GitHub</span>' : ''} ${c.id ? `<button class="btn danger" data-action="del-changelog" data-id="${esc(c.id)} btn-inline">刪除</button>` : ''}</p>`).join('') || '<p class="muted">尚無更新日誌。</p>'}
+      ${logs.map((c) => `<p><b>${esc(c.version || '')}</b> ${esc(c.title)}${c.source === 'github' ? ' <span class="badge">GitHub</span>' : ''} ${c.id ? `<button class="btn danger btn-inline" data-action="del-changelog" data-id="${esc(c.id)}">刪除</button>` : ''}</p>`).join('') || '<p class="muted">尚無更新日誌。</p>'}
       <div class="row"><input id="cl-ver" class="field" placeholder="版本" style="flex:1"><input id="cl-title" class="field" placeholder="標題" style="flex:2"></div>
       <input id="cl-body" class="field" placeholder="內容">
       <button class="btn secondary" data-action="add-changelog">新增日誌</button>
@@ -1004,7 +1068,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'del-daily-item') { if (!confirm('確定刪除這筆每日菜單品項？')) return; await api('adminDeleteDailyMenuItem', { itemId: act.dataset.id }); toast('已刪除。'); await loadAdminTab('daily'); render(); }
     else if (a === 'daily-month-go') { state.admin.dailyMonth = $('#daily-month').value || undefined; await loadAdminTab('daily'); render(); }
     else if (a === 'del-daily-day') { if (!confirm(`確定刪除 ${act.dataset.date} 整日每日菜單？`)) return; await api('adminDeleteDailyMenu', { date: act.dataset.date }); toast('已刪除整日。'); await loadAdminTab('daily'); render(); }
-    else if (a === 'clear-daily') { if (!confirm('確定清除整月每日菜單？')) return; await api('adminClearDailyMenus', { month: state.admin.daily?.month || new Date().toISOString().slice(0, 7) }); toast('已清除。'); await loadAdminTab('daily'); render(); }
+    else if (a === 'clear-daily') { if (!confirm('確定清除整月每日菜單？')) return; await api('adminClearDailyMenus', { month: state.admin.daily?.month || taipeiToday().slice(0, 7) }); toast('已清除。'); await loadAdminTab('daily'); render(); }
     else if (a === 'activity-more') { const cur = state.admin.activity?.logs || []; const more = await api('adminGetActivityLog', { limit: 50, offset: cur.length }); if (!(more.logs || []).length) { toast('沒有更多紀錄。'); return; } state.admin.activity = { logs: [...cur, ...more.logs] }; render(); }
     else if (a === 'export-activity') {
       const logs = state.admin.activity?.logs || [];
@@ -1037,16 +1101,16 @@ document.addEventListener('click', async (e) => {
     }
     else if (a === 'export-backup') { const b = await api('adminExportBackup', { page: 0, pageSize: 500 }); const blob = new Blob([JSON.stringify(b, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'ordering-backup.json'; link.click(); URL.revokeObjectURL(url); toast('備份已下載（共 ' + Object.values(b.tables || {}).reduce((n, rows) => n + (rows?.length || 0), 0) + ' 筆資料）。'); }
     else if (a === 'schedule-prev-week' || a === 'schedule-next-week' || a === 'schedule-this-week') {
-      if (a === 'schedule-this-week') state.admin.scheduleWeek = isoWeekLabel(new Date().toISOString().slice(0, 10));
-      else { const cur = state.admin.schedule?.weekLabel || isoWeekLabel(new Date().toISOString().slice(0, 10)); const m = cur.match(/^(\d{4})-W(\d{1,2})$/); const jan4 = new Date(Date.UTC(Number(m[1]), 0, 4)); const monday = new Date(jan4); monday.setUTCDate(jan4.getUTCDate() - ((jan4.getUTCDay() + 6) % 7) + (Number(m[2]) - 1) * 7 + (a === 'schedule-next-week' ? 7 : -7)); state.admin.scheduleWeek = isoWeekLabel(monday.toISOString().slice(0, 10)); }
+      if (a === 'schedule-this-week') state.admin.scheduleWeek = isoWeekLabel(taipeiToday());
+      else { const cur = state.admin.schedule?.weekLabel || isoWeekLabel(taipeiToday()); const m = cur.match(/^(\d{4})-W(\d{1,2})$/); const jan4 = new Date(Date.UTC(Number(m[1]), 0, 4)); const monday = new Date(jan4); monday.setUTCDate(jan4.getUTCDate() - ((jan4.getUTCDay() + 6) % 7) + (Number(m[2]) - 1) * 7 + (a === 'schedule-next-week' ? 7 : -7)); state.admin.scheduleWeek = isoWeekLabel(monday.toISOString().slice(0, 10)); }
       await loadAdminTab('schedule'); render();
     }
     else if (a === 'publish-week') { await api('adminPublishWeek', { weekLabel: state.admin.schedule?.weekLabel }); toast('本週已公布。'); await loadAdminTab('schedule'); render(); }
     else if (a === 'set-week-cutoff') {
-      const t = prompt('整週截止時間（HH:mm，台北時間）', '15:00'); if (!t) return;
+      const t = prompt('整週截止時間（HH:mm，台北時間）', '10:00'); if (!t) return;
       await api('adminSetWeekCutoff', { weekLabel: state.admin.schedule?.weekLabel, cutoffTime: t }); toast('整週截止已更新。'); await loadAdminTab('schedule'); render();
     }
-    else if (a === 'add-session') { openSessionModal({ orderDate: act.dataset.date }); }
+    else if (a === 'add-session') { openSessionModal(null, act.dataset.date || ''); }
     else if (a === 'edit-session') { const s = (state.admin.schedule?.sessions || []).find((x) => x.sessionId === act.dataset.id); if (s) openSessionModal(s); else toast('找不到場次。'); }
     else if (a === 'move-session') { const d = prompt('搬移到的新日期（YYYY-MM-DD）'); if (!d) return; await api('adminUpdateSessionDate', { sessionId: act.dataset.id, orderDate: d }); toast('場次已搬移。'); await loadAdminTab('schedule'); render(); }
     else if (a === 'close-session') { if (!confirm('確定關閉此場次嗎？關閉後學生無法再下單。')) return; await api('adminCloseSession', { sessionId: act.dataset.id }); toast('場次已關閉。'); await loadAdminTab('schedule'); render(); }
@@ -1151,11 +1215,11 @@ document.addEventListener('click', async (e) => {
     else if (a === 'day-summary') { const date = $('#day-pick').value; if (!date) return; state.admin.dashboard = await api('adminGetDaySummary', { date }); render(); }
     else if (a === 'duty-set') {
       const seat = prompt('值日座號（例如 05）'); if (!seat) return;
-      const date = prompt('值日日期（YYYY-MM-DD）', new Date().toISOString().slice(0, 10)); if (!date) return;
+      const date = prompt('值日日期（YYYY-MM-DD）', taipeiToday()); if (!date) return;
       const v = await api('adminResolveSeat', { seatNo: seat });
       await api('adminSetDuty', { userId: v.student?.id, date }); toast('值日已指派。'); await loadAdminTab('dashboard'); render();
     }
-    else if (a === 'duty-clear') { const date = prompt('清除哪天的指派（YYYY-MM-DD）', new Date().toISOString().slice(0, 10)); if (!date) return; await api('adminClearDuty', { date }); toast('已清除。'); await loadAdminTab('dashboard'); render(); }
+    else if (a === 'duty-clear') { const date = prompt('清除哪天的指派（YYYY-MM-DD）', taipeiToday()); if (!date) return; await api('adminClearDuty', { date }); toast('已清除。'); await loadAdminTab('dashboard'); render(); }
     else if (a === 'copy-overdue') {
       const list = state.admin.overdue?.overdue || [];
       if (!list.length) { toast('目前沒有逾期名單。'); return; }
@@ -1168,9 +1232,9 @@ document.addEventListener('click', async (e) => {
       downloadCsv(`orders-${d.date}.csv`, '日期,座號,姓名,品項,金額,付款狀態,取餐狀態', d.orders.map((o) => [d.date, o.seatNo, o.studentName, o.itemName, o.totalPrice, o.paymentStatus, o.pickupStatus]));
       toast('訂單 CSV 已下載。');
     }
-    else if (a === 'settle-week') { const w = prompt('週別（例如 2026-W50）', isoWeekLabel(new Date().toISOString().slice(0, 10))); if (!w) return; const r = await api('adminSettleWeek', { weekLabel: w }); toast(`週結算完成：${r.settledOrders} 筆、共 $${r.settledAmount}。`); await loadAdminTab('dashboard'); render(); }
+    else if (a === 'settle-week') { const w = prompt('週別（例如 2026-W50）', isoWeekLabel(taipeiToday())); if (!w) return; const r = await api('adminSettleWeek', { weekLabel: w }); toast(`週結算完成：${r.settledOrders} 筆、共 $${r.settledAmount}。`); await loadAdminTab('dashboard'); render(); }
     else if (a === 'admin-order') {
-      const date = prompt('補單日期（YYYY-MM-DD）', state.admin.dashboard?.date || new Date().toISOString().slice(0, 10)); if (!date) return;
+      const date = prompt('補單日期（YYYY-MM-DD）', state.admin.dashboard?.date || taipeiToday()); if (!date) return;
       const sched = await api('adminGetWeekSchedule', { weekLabel: isoWeekLabel(date) });
       const sessions = (sched.sessions || []).filter((x) => x.orderDate === date);
       if (!sessions.length) { toast('該日沒有場次。'); return; }
@@ -1212,7 +1276,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'ai-monthly') {
       const file = await pickFile('application/pdf,image/*'); if (!file) return;
       toast('辨識中…'); const f = await readFileBase64(file);
-      const month = state.admin.daily?.month || new Date().toISOString().slice(0, 7);
+      const month = state.admin.daily?.month || taipeiToday().slice(0, 7);
       const r = await api('aiRecognizeMonthlyMenu', { pdfBase64: f.base64, mimeType: f.mimeType, month });
       const entries = r.entries || [];
       if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog');
@@ -1223,7 +1287,7 @@ document.addEventListener('click', async (e) => {
       const vendors = idx.vendors || [];
       openModal(`<h2>合作社菜單爬蟲</h2>
         <label class="lbl">廠商</label><select id="crawl-vendor" class="field">${vendors.map((v) => `<option value="${esc(v.vendor)}">${esc(v.vendor)}</option>`).join('')}</select>
-        <label class="lbl">月份</label><input id="crawl-month" class="field" value="${esc(idx.month || new Date().toISOString().slice(0, 7))}">
+        <label class="lbl">月份</label><input id="crawl-month" class="field" value="${esc(idx.month || taipeiToday().slice(0, 7))}">
         <label class="lbl">抓不到價格時的預設價格（元）</label><input id="crawl-price" class="field" inputmode="numeric" value="65">
         <button class="btn block" id="btn-crawl-go">下載並辨識</button><button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
       $('#btn-crawl-go').onclick = async () => {

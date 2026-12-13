@@ -12,7 +12,7 @@ function check(name, cond, extra = '') {
   else { fail++; failures.push(name); console.log(`  FAIL ${name} ${extra}`); }
 }
 async function gas(action, data = {}, token = '') {
-  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token }) });
+  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ action, data, token }) });
   const j = await res.json().catch(() => ({}));
   return { status: res.status, ...j };
 }

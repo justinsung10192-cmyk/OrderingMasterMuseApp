@@ -19,7 +19,7 @@ function check(name, cond, extra = '') {
   else { fail++; failures.push(name); console.log(`  FAIL ${name} ${extra}`); }
 }
 async function gas(action, data = {}, token = '', extraHeaders = {}) {
-  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extraHeaders }, body: JSON.stringify({ action, data, token }) });
+  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...extraHeaders }, body: JSON.stringify({ action, data, token }) });
   const text = await res.text();
   let j = {};
   try { j = JSON.parse(text); } catch { /* 非 JSON 回應 */ }
@@ -69,7 +69,7 @@ DELETE FROM menu_recommendations WHERE class_id='demo' AND store_name LIKE 'S-%'
 
 async function main() {
   console.log('== 訂餐系統 v1 資安測試＋滲透測試（本機）==');
-  const health = await fetch(`${BASE}/api/health`).then((r) => r.json()).catch(() => null);
+  const health = await fetch(`${BASE}/api/health`, { headers: { Connection: 'close' } }).then((r) => r.json()).catch(() => null);
   if (!health?.ok) { console.log('Worker 未啟動：請先跑 npx wrangler dev。'); process.exit(2); }
   resetTestData();
 

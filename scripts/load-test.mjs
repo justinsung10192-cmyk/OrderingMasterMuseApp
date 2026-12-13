@@ -16,7 +16,7 @@ const TS = Date.now().toString(36);
 
 async function gas(action, data = {}, token = '') {
   const t0 = Date.now();
-  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token }) });
+  const res = await fetch(`${BASE}/api/gas`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify({ action, data, token }) });
   const j = await res.json().catch(() => ({}));
   return { ms: Date.now() - t0, status: res.status, ...j };
 }
@@ -65,7 +65,7 @@ DELETE FROM stores WHERE class_id='demo' AND id NOT IN ('seed-store-1','seed-sto
 
 async function main() {
   console.log('== 訂餐系統 v1 壓力測試（本機）==');
-  const health = await fetch(`${BASE}/api/health`).then((r) => r.json()).catch(() => null);
+  const health = await fetch(`${BASE}/api/health`, { headers: { Connection: 'close' } }).then((r) => r.json()).catch(() => null);
   if (!health?.ok) { console.log('Worker 未啟動：請先跑 npx wrangler dev。'); process.exit(2); }
   resetTestData();
 

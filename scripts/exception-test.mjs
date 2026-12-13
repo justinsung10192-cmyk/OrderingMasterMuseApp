@@ -52,7 +52,7 @@ async function rawReq(label, method, path, body, headers = {}) {
   const t0 = Date.now();
   try {
     const res = await fetch(`${BASE}${path}`, {
-      method, headers, body,
+      method, headers: { Connection: 'close', ...headers }, body,
       signal: AbortSignal.timeout(15000),
     });
     const text = await res.text();
@@ -527,9 +527,14 @@ async function main() {
   expectOk('月底 2028-01-31 場次可建立', monthEnd);
   const yearEnd = await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: '2027-12-31', cutoffTime: '23:59' }, adminToken);
   expectOk('年底 2027-12-31 23:59 場次可建立', yearEnd);
-  for (const [label, t] of [['24:00', '24:00'], ['23:60', '23:60'], ['99:99', '99:99'], ['abc', 'abc'], ['空字串', ''], ['25:61', '25:61']]) {
+  for (const [label, t] of [['24:00', '24:00'], ['23:60', '23:60'], ['99:99', '99:99'], ['abc', 'abc'], ['25:61', '25:61']]) {
     expectFail(`場次截止時間 ${label} 應被拒`, await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: tomorrow, cutoffTime: t }, adminToken));
   }
+  const emptyCutoff = await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: tomorrow, cutoffTime: '' }, adminToken);
+  expectOk('場次截止時間空字串預設當天 10:00', emptyCutoff);
+  const emptySched = await gas('adminGetWeekSchedule', { weekLabel: emptyCutoff.data?.weekLabel }, adminToken);
+  const emptySession = (emptySched.data?.sessions || []).find((x) => x.sessionId === emptyCutoff.data?.sessionId);
+  check('空字串截止實際為台北 10:00', !!emptySession && new Date(new Date(emptySession.cutoffTime).getTime() + 8 * 3600 * 1000).getUTCHours() === 10, JSON.stringify(emptySession));
   // 截止時間與訂餐日期不一致（ISO 全時間戳）
   const cutoffFar = await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: tomorrow, cutoffTime: '2030-01-01T00:00:00+08:00' }, adminToken);
   check('截止時間遠晚於訂餐日（2030）應被拒/校正', cutoffFar.ok === false, `ok=${cutoffFar.ok}`);
@@ -865,7 +870,7 @@ DELETE FROM stores WHERE id='exc-store';
 DELETE FROM classes WHERE class_id='exc-class';`);
   // 還原驗證對齊約束：含負交易金額（錢包扣款）的備份 dryRun 不應被整批拒絕
   // （外部 SQL 直接寫入 persist DB 後，dev server 首個請求可能連線中斷，先 warmup）
-  for (let i = 0; i < 5; i++) { try { const h = await fetch(`${BASE}/api/health`); if (h.ok) break; } catch { /* retry */ } }
+  for (let i = 0; i < 5; i++) { try { const h = await fetch(`${BASE}/api/health`, { headers: { Connection: 'close' } }); if (h.ok) break; } catch { /* retry */ } }
   const restoreDry = await gas('adminRestoreBackup', {
     dryRun: true,
     tables: { transactions: [{ id: 'exc-restore-tx', class_id: 'demo', user_id: 'u', amount_cents: -5000, kind: 'Wallet', created_at: 0 }] },
