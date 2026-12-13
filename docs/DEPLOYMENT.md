@@ -181,3 +181,31 @@
 - 正式測試：臨時 Student/Admin 與 TEST 店家／品項／場次完整生命週期 52 項檢查，48 項直接通過、4 項為測試腳本欄位假設錯誤（實際回應形狀不同，行為正確）；涵蓋預設下週 W51、空菜單／放假標示、草稿不可見、公布、下單／改單、編輯確認、整週截止、跨週搬移、關閉／重開、刪除退款、空菜單公布確認與下單拒絕、每日品項、月匯入草稿、固定店家展開／停用、放假、投票 W51。未在正式環境執行取消全部固定店家與取消放假補展開，避免影響真實內訂；該邏輯由本機測試覆蓋。測試資料硬刪除後 25 表與 baseline 完全一致，FK 違規 0，殘留 0。
 - 部署：GitHub `0299131b8592eaa7b856bc7e2dfbd6dc32e24270`；Pages 線上 app.js／styles.css／sw.js md5 與本機一致，sw 快取 v10 → v11；Worker deployment `4f89b0ffe120467d9ac8e829aa2be479`，plain_text vars、D1、VAPID secrets、Cron `0 * * * *` 保留；health、public config、CORS 正確／惡意 Origin 驗證通過。
 - 未驗證：iPhone 真機 sticky／safe-area／底部導覽遮擋、推播送達、AI 辨識（未設金鑰）。
+
+## W51 誤觸週結算回復＋防誤按＋排程漸進載入（2026-12-14）
+
+- 誤觸結算：2026-12-13 23:32 CST `adminSettleWeek` 結算 2026-W51 共 7 筆、83,700 分；
+  已於同日 23:41 CST 以 `adminSettleWeekRevert` audit 精確回復（訂單回到
+  UnpaidCash／PartiallyPaid，待繳 83,700 分；錢包與交易未被結算改動）。
+  2026-12-14 使用者核准後唯讀對照正式 D1 確認回復已生效，未重複回復；
+  之後新增的真實訂單保留，FK check 0 違規。回復前備份存本機
+  `migration/backups/`（gitignore，不推 GitHub）。
+- 防誤按：新增 `adminPreviewSettleWeek` 預覽（週別／日期範圍／場次／待結算筆數與金額／
+  錢包與現金拆分／是否未來週，不寫入）；`adminSettleWeek` 後端強制
+  `confirm=true`＋`expectedOrders`＋`expectedCents` 與預覽一致，未來週另需
+  `confirmFutureWeek=true`，資料變動回 `SETTLE_CONFIRM_REQUIRED` 要求重新預覽。
+  前端未預覽時結算按鈕停用，預覽後顯示筆數金額並最後 confirm。
+- 排程漸進載入：點排程立即切頁顯示工具列／週別／日期骨架；
+  `adminGetWeekSchedule` 支援 `part=core`（場次／店家／放假先呈現）與
+  `part=extras`（空菜單／訂單數／固定店家後補），不帶 part 維持完整回傳；
+  同週快取先呈現再背景更新，請求序號防競態，公布前若 extras 未到會提示稍候。
+  正式量測（本機 VM 經網路，僅供相對參考）：完整排程中位數約 461–576ms／17.8KB，
+  core 約 563ms／12.1KB，extras 約 541ms／12.1KB；首屏骨架為點擊立即呈現。
+- 本機測試：validate 135/135、security 46/46、exception 379/379、
+  test-session-settings PASS、前端與 Worker 語法檢查通過。
+- 部署：GitHub `2211b961`（防誤按，sw v12）、`bf93fdfb`（排程漸進，sw v13）；
+  Worker deployment `749dc6ea`（防誤按）、`6b46901e`（排程漸進），
+  plain_text vars、D1、VAPID secrets、Cron `0 * * * *` 保留；
+  Pages 線上 sw v13、app.js 含預覽與漸進載入，health／CORS 驗證通過。
+  線上以臨時 Admin 驗證預覽與未確認／金額不符結算被拒（409），測試帳號已刪除，
+  使用者回到 39 人。真機渲染與推播送達仍未驗證。
