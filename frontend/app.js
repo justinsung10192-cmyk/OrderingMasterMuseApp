@@ -23,6 +23,54 @@ function formatTaipeiDateTime(value, options = {}) {
   if (!Number.isFinite(d.getTime())) return '—';
   return new Intl.DateTimeFormat('zh-Hant-TW', { timeZone: 'Asia/Taipei', hourCycle: 'h23', ...options }).format(d);
 }
+
+/* ---------- 訂單明細共用呈現（核銷／我的訂單／總覽） ---------- */
+function paymentBadge(status) {
+  const map = { Paid: ['已繳', 'ok'], PaidCash: ['已繳', 'ok'], PaidWallet: ['已繳', 'ok'], PartiallyPaid: ['部分繳費', 'warn'], UnpaidCash: ['未繳', 'bad'] };
+  const [label, cls] = map[status] || [status || '未繳', 'warn'];
+  return `<span class="order-badge ${cls}">${esc(label)}</span>`;
+}
+function pickupBadge(status) {
+  return status === 'PickedUp' ? '<span class="order-badge ok">已取餐</span>' : '<span class="order-badge warn">未取餐</span>';
+}
+function orderLineList(o) {
+  const raw = (o?.lines?.length ? o.lines : (o?.items || []).map((i) => ({
+    name: i.itemName || i.name || '未命名品項', quantity: Number(i.quantity || 0),
+    unitPrice: Number(i.unitPriceCents ?? Math.round(Number(i.unitPrice || 0) * 100)) / 100,
+    lineTotal: Number(i.lineTotalCents ?? (Number(i.unitPriceCents || 0) * Number(i.quantity || 0))) / 100,
+    options: (i.options || []).map((op) => ({ name: op.name || '', group: op.group || '', price: Number(op.priceCents ?? Math.round(Number(op.price || 0) * 100)) / 100 })),
+  })));
+  if (!raw.length) return o?.itemName ? `<div class="order-line"><div class="order-line-main"><b>${esc(o.itemName)}</b></div></div>` : '<p class="muted">（無餐點明細）</p>';
+  return raw.map((l) => {
+    const qty = Number(l.quantity || 0);
+    const unit = Number(l.unitPrice || 0);
+    const total = Number(l.lineTotal ?? unit * qty);
+    const opts = (l.options || []).filter((op) => op?.name);
+    return `<div class="order-line">
+      <div class="order-line-main"><b>${esc(l.name || '未命名品項')}</b><span class="order-qty">× ${esc(qty)}</span></div>
+      <div class="order-line-price"><span class="muted">單價 ${money(unit)}</span><b>小計 ${money(total)}</b></div>
+      ${opts.length ? `<div class="order-options" aria-label="選項">${opts.map((op) => `<span class="option-tag">${op.group ? `<span class="option-group">${esc(op.group)}：</span>` : ''}${esc(op.name)}${Number(op.price) > 0 ? ` <b>+${money(op.price)}</b>` : ''}</span>`).join('')}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+function orderNoteHtml(o) {
+  const note = String(o?.note || '').trim();
+  return note ? `<div class="order-note"><span class="order-note-label">備註</span><span>${esc(note)}</span></div>` : '';
+}
+function orderCardHtml(o, { title = '', actions = '' } = {}) {
+  const outstanding = Number(o?.outstandingAmount ?? o?.outstanding ?? 0);
+  return `<article class="order-card">
+    <div class="order-card-head">
+      <div class="order-card-title">${title ? `<b>${esc(title)}</b>` : ''}<span>${esc(o?.orderDate || '')}${o?.storeName ? ` · ${esc(o.storeName)}` : ''}</span></div>
+      <div class="order-badges">${paymentBadge(o?.paymentStatus)}${pickupBadge(o?.pickupStatus)}</div>
+    </div>
+    <div class="order-lines">${orderLineList(o)}</div>
+    ${orderNoteHtml(o)}
+    <div class="order-total"><span>總額 <b>${money(o?.totalPrice)}</b></span>${outstanding > 0 ? `<span class="order-outstanding">待繳 <b>${money(outstanding)}</b></span>` : '<span class="muted">無待繳</span>'}</div>
+    ${actions ? `<div class="order-actions">${actions}</div>` : ''}
+  </article>`;
+}
+
 const state = {
   token: (() => { try { return localStorage.getItem('meal.token') || ''; } catch (_) { return ''; } })(),
   user: null, boot: null, view: 'order', adminTab: 'dashboard',
@@ -300,7 +348,7 @@ function renderOrder() {
     const cutoff = x.cutoffPassed || new Date(x.cutoffTime).getTime() <= Date.now();
     return `<button class="session ${cutoff ? 'is-cutoff' : ''} ${empty ? 'is-empty-menu' : ''}" data-session="${esc(x.sessionId)}">
       <div class="row space"><span class="store">${esc(x.storeName)}</span><span>${mine ? '<span class="badge">已訂</span> ' : ''}${x.isTreat ? '<span class="badge warn">請客</span> ' : ''}${isHoliday ? '<span class="badge bad">放假日</span> ' : ''}${empty ? '<span class="badge bad">菜單未設定</span> ' : ''}<span class="badge ${cutoff ? 'bad' : ''}" data-session-status>${cutoff ? '已截止' : '開放中'}</span></span></div>
-      <div class="meta">${esc(x.orderDate)} · 截止 ${esc(formatTaipeiDateTime(x.cutoffTime, { hour: '2-digit', minute: '2-digit' }))} · <span data-cd="${new Date(x.cutoffTime).getTime()}"></span>${empty ? ' · 管理員尚未設定品項' : ''}${mine ? ' · ' + esc(mine.itemName || '') + ' · ' + money(mine.totalPrice) + ' · ' + esc(mine.paymentStatus) : ''}</div>
+      <div class="meta">${esc(x.orderDate)} · 截止 ${esc(formatTaipeiDateTime(x.cutoffTime, { hour: '2-digit', minute: '2-digit' }))} · <span data-cd="${new Date(x.cutoffTime).getTime()}"></span>${empty ? ' · 管理員尚未設定品項' : ''}${mine ? ' · 已訂 ' + money(mine.totalPrice) : ''}</div>${mine ? `<div class="meta">${paymentBadge(mine.paymentStatus)}${pickupBadge(mine.pickupStatus)}</div>${orderNoteHtml(mine)}` : ''}
     </button>`;
   };
   const weekday = (d) => ['日', '一', '二', '三', '四', '五', '六'][new Date(d + 'T00:00:00Z').getUTCDay()];
@@ -454,7 +502,7 @@ function renderWallet() {
     <p class="muted">儲值與現金結帳請找管理員，或出示下方繳費 QR。</p>
     <div class="row"><button class="btn" data-action="show-qr-pay">繳費 QR</button><button class="btn secondary" data-action="show-qr-pickup">取餐 QR</button></div></div>
   <div class="card scroll-anchor" id="wallet-orders"><h2>我的訂單</h2>
-    ${(w?.orders || []).map((o) => `<p>${esc(o.orderDate)} ${esc(o.storeName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · 取餐 ${esc(o.pickupStatus)}${Number(o.outstandingAmount) > 0 ? ` · <b style="color:#b91c1c">尚欠 ${money(o.outstandingAmount)}</b>` : ''}</p>`).join('') || '<p class="muted">目前沒有訂單。</p>'}</div>
+    ${(w?.orders || []).map((o) => orderCardHtml(o)).join('') || '<p class="muted">目前沒有訂單。</p>'}</div>
   <details class="card compact-details"><summary>交易紀錄</summary><table class="tbl"><tr><th>時間</th><th>內容</th><th style="text-align:right">金額</th></tr>${rows || '<tr><td colspan="3" class="muted">尚無紀錄。</td></tr>'}</table>
     ${w?.hasMore ? '<button class="btn secondary block" data-action="wallet-more" style="margin-top:8px">載入更多</button>' : ''}</details>
   <div class="card scroll-anchor" id="wallet-debts"><h2>自訂欠費</h2><p class="muted">記錄同學之間的借貸（例如先幫付午餐錢）。</p>
@@ -1047,7 +1095,7 @@ function renderAdmin() {
       <div class="row"><button class="btn secondary" data-action="duty-set">指派值日</button><button class="btn secondary" data-action="duty-clear">清除今日值日</button></div>
       <details class="compact-details"><summary>未繳清名單（${esc((d.unpaidDebtors || []).length)} 人）</summary>${(d.unpaidDebtors || []).slice(0, 20).map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無未繳。</p>'}</details>
       <details class="compact-details"><summary>逾期未結（${esc(overdue.length)} 人）</summary>${overdue.map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無逾期。</p>'}</details>
-      <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>今日訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(d.orders || []).slice(0, 30).map((o) => `<p class="small">${esc(o.seatNo)} ${esc(o.studentName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · ${esc(o.pickupStatus)} <button class="btn danger btn-inline" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消</button></p>`).join('') || '<p class="muted">今日尚無訂單。</p>'}</details></div>
+      <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>今日訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(d.orders || []).slice(0, 30).map((o) => orderCardHtml(o, { title: `${o.seatNo || ''} ${o.studentName || ''}`.trim(), actions: `<button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消此訂單</button>` })).join('') || '<p class="muted">今日尚無訂單。</p>'}</details></div>
       <details class="card compact-details scroll-anchor" id="dashboard-backup"><summary>備份</summary><p class="muted">匯出會分頁下載完整資料（每頁 500 筆），不截斷；密碼雜湊、PIN／QR 雜湊、AI 金鑰已剔除。</p><button class="btn secondary" data-action="export-backup">下載備份（JSON）</button>
       <p class="muted" style="margin-top:8px">還原備份請用離線遷移工具先驗證再匯入；線上還原需在設定頁的「還原備份」區上傳備份檔並輸入確認碼。</p></details>`;
   } else if (t === 'schedule' && (!state.admin.schedule || (state.admin.scheduleLoading && state.admin.schedule.weekLabel !== state.admin.scheduleWeek))) {
@@ -1189,20 +1237,34 @@ function renderAdmin() {
         <button class="btn secondary" data-action="toggle-user" data-id="${esc(u.id)}" data-on="${u.isDisabled ? 1 : 0}">${u.isDisabled ? '啟用' : '停用'}</button>
         <button class="btn danger" data-action="del-user" data-id="${esc(u.id)}">刪除</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">找不到符合的帳號。</td></tr>'}</table></div>`;
   } else if (t === 'verify') {
-    body = toolbar('核銷常用操作', `
-      <button class="btn" data-action="scan">開啟掃碼</button>
-      <button class="btn secondary" data-action="scan-photo">上傳照片掃碼</button>
-      <button class="btn secondary" data-action="jump" data-target="verify-pin">輸入 PIN</button>
-      <button class="btn secondary" data-action="jump" data-target="verify-seat">輸入座號</button>`) +
-    `<div class="card"><h2>核銷（QR + 4 位 PIN）</h2>
-      <p class="muted">掃描學生的 QR、輸入 4 位 PIN，或直接輸入座號，即可快速執行「儲值、扣款結帳、取餐標記」。</p>
-      <input id="scan-photo-file" type="file" accept="image/*" style="display:none">
-      <div id="qr-reader" style="margin-top:8px"></div>
-      <label class="lbl">4 位 PIN</label><input id="verify-pin" class="field scroll-anchor" inputmode="numeric" maxlength="4" placeholder="例如 1234">
-      <button class="btn" data-action="resolve-pin">以 PIN 查詢</button>
-      <label class="lbl">座號</label><input id="verify-seat" class="field scroll-anchor" inputmode="numeric" placeholder="例如 05">
-      <button class="btn secondary" data-action="resolve-seat">以座號查詢</button>
-      <div id="verify-result" style="margin-top:10px"></div></div>`;
+    body = `<div class="card verify-card"><h2>核銷查詢</h2>
+      <p class="muted">選擇一種方式查詢學生，結果會顯示今日訂單、歷史未繳、備註與選項。</p>
+      <section class="verify-method" aria-labelledby="verify-scan-title">
+        <h3 id="verify-scan-title">1. 掃描 QR</h3>
+        <div class="verify-method-actions">
+          <button class="btn" data-action="scan">開啟相機掃碼</button>
+          <button class="btn secondary" data-action="scan-photo">上傳照片掃碼</button>
+        </div>
+        <input id="scan-photo-file" type="file" accept="image/*" style="display:none">
+        <div id="qr-reader"></div>
+      </section>
+      <section class="verify-method" aria-labelledby="verify-pin-title">
+        <h3 id="verify-pin-title">2. 輸入 4 位 PIN</h3>
+        <label class="lbl" for="verify-pin">PIN</label>
+        <div class="verify-input-row">
+          <input id="verify-pin" class="field scroll-anchor" inputmode="numeric" autocomplete="one-time-code" maxlength="4" placeholder="例如 1234">
+          <button class="btn" data-action="resolve-pin">查詢</button>
+        </div>
+      </section>
+      <section class="verify-method" aria-labelledby="verify-seat-title">
+        <h3 id="verify-seat-title">3. 輸入座號</h3>
+        <label class="lbl" for="verify-seat">座號</label>
+        <div class="verify-input-row">
+          <input id="verify-seat" class="field scroll-anchor" inputmode="numeric" placeholder="例如 05">
+          <button class="btn secondary" data-action="resolve-seat">查詢</button>
+        </div>
+      </section>
+      <div id="verify-result" aria-live="polite"></div></div>`;
   } else if (t === 'leave' && state.admin.leaves) {
     body = toolbar('請假常用操作', `<button class="btn secondary" data-action="refresh">重新整理</button>`) +
     `<div class="card"><h2>請假審核</h2>
@@ -1312,13 +1374,25 @@ function renderVerifyResult(v) {
   const el = $('#verify-result'); if (!el) return;
   state.verifySeatNo = v.student?.seatNo || v.student?.studentNo || '';
   state.verifyUserId = v.student?.id || '';
-  const rows = [...(v.todayOrders || []), ...(v.unpaidOrders || []).filter((o) => !(v.todayOrders || []).some((t) => t.orderId === o.orderId))];
-  el.innerHTML = `<div class="card"><b>${esc(v.student?.name || '')}（${esc(v.student?.seatNo || '')}）</b>
-    <p>錢包：${money(v.walletBalance)} · 欠費：${money(v.totalDebt)}</p>
-    ${rows.map((o) => `<p>${esc(o.orderDate)} ${esc(o.storeName)}：${esc(o.itemName)} · ${money(o.totalPrice)} · ${esc(o.paymentStatus)} · 取餐 ${esc(o.pickupStatus)}
-      ${o.paymentStatus !== 'Paid' ? `<button class="btn" data-action="v-settle" data-order="${esc(o.orderId)}">結帳</button> <button class="btn secondary" data-action="v-partial" data-order="${esc(o.orderId)}">部分繳費</button>` : ''}
-      ${o.pickupStatus !== 'PickedUp' ? `<button class="btn secondary" data-action="v-pickup" data-order="${esc(o.orderId)}">取餐</button>` : ''}</p>`).join('') || '<p class="muted">今日無訂單。</p>'}
-    <div class="row"><button class="btn secondary" data-action="v-topup" data-user="${esc(v.student?.id)}">儲值</button></div></div>`;
+  const todayOrders = v.todayOrders || [];
+  const todayIds = new Set(todayOrders.map((o) => o.orderId));
+  const otherUnpaid = (v.unpaidOrders || []).filter((o) => !todayIds.has(o.orderId));
+  const actionsFor = (o) => `
+    ${Number(o.outstanding ?? o.outstandingAmount ?? 0) > 0 ? `<button class="btn" data-action="v-settle" data-order="${esc(o.orderId)}">結帳 ${money(o.outstanding ?? o.outstandingAmount)}</button><button class="btn secondary" data-action="v-partial" data-order="${esc(o.orderId)}">部分繳費</button>` : ''}
+    ${o.pickupStatus !== 'PickedUp' ? `<button class="btn secondary" data-action="v-pickup" data-order="${esc(o.orderId)}">標記取餐</button>` : ''}`;
+  const group = (title, orders, emptyText) => `<section class="verify-group"><h3>${esc(title)} <span class="muted">（${esc(orders.length)} 筆）</span></h3>
+    ${orders.map((o) => orderCardHtml(o, { actions: actionsFor(o) })).join('') || `<p class="muted">${esc(emptyText)}</p>`}</section>`;
+  el.innerHTML = `<div class="verify-student">
+      <div class="verify-student-main"><span class="verify-seat">${esc(v.student?.seatNo || '—')} 號</span><b>${esc(v.student?.name || '')}</b></div>
+      <div class="verify-balances">
+        <div><span>錢包餘額</span><b>${money(v.walletBalance)}</b></div>
+        <div class="${Number(v.totalDebt) > 0 ? 'has-debt' : ''}"><span>總欠費</span><b>${money(v.totalDebt)}</b></div>
+      </div>
+      <button class="btn secondary block" data-action="v-topup" data-user="${esc(v.student?.id)}">儲值</button>
+    </div>
+    ${group('今日訂單（取餐優先）', todayOrders, '今日沒有訂單。')}
+    ${group('歷史／其他未繳訂單', otherUnpaid, '沒有其他未繳訂單。')}`;
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 /* ---------- 小工具：ISO 週別、檔案選擇、CSV 下載、AI 匯入預覽 ---------- */
@@ -1653,7 +1727,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'export-orders-csv') {
       const d = state.admin.dashboard;
       if (!d?.orders?.length) { toast('今日沒有訂單。'); return; }
-      downloadCsv(`orders-${d.date}.csv`, '日期,座號,姓名,品項,金額,付款狀態,取餐狀態', d.orders.map((o) => [d.date, o.seatNo, o.studentName, o.itemName, o.totalPrice, o.paymentStatus, o.pickupStatus]));
+      downloadCsv(`orders-${d.date}.csv`, '日期,座號,姓名,品項,選項,備註,金額,待繳,付款狀態,取餐狀態', d.orders.map((o) => [d.date, o.seatNo, o.studentName, o.itemName, (o.lines || []).flatMap((l) => (l.options || []).map((op) => `${l.name}:${op.group ? op.group + ':' : ''}${op.name}${Number(op.price) > 0 ? '(+' + op.price + ')' : ''}`)).join('；'), o.note || '', o.totalPrice, o.outstandingAmount ?? '', ({ PaidCash: '已繳', PaidWallet: '已繳', Paid: '已繳', PartiallyPaid: '部分繳費', UnpaidCash: '未繳' })[o.paymentStatus] || o.paymentStatus, o.pickupStatus === 'PickedUp' ? '已取餐' : '未取餐']));
       toast('訂單 CSV 已下載。');
     }
     else if (a === 'settle-week') { openSettleWeekModal(); }

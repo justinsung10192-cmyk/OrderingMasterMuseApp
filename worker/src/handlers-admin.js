@@ -9,7 +9,7 @@
 //   訂單呈現——users 表無 is_deleted 欄位，故以 is_disabled=1 + student_name 標記呈現，訂單保留）。
 // - 全部管理員寫入操作寫 audit_log（舊系統只有行事曆 log）。
 import { appError, uuid, nowMs, taipeiDateString, weekLabelOf, currentWeekLabel, nextWeekLabel, weekDates, isValidWeekLabel, cutoffMsForDate, taipeiLocalToMs, weekdayName, reqStr, reqInt, reqId, reqMoney, reqBool, reqTime, normalizeOptions, isValidDateStr } from './lib.js';
-import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, outstandingCents, stmt } from './db.js';
+import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, orderLines, outstandingCents, stmt } from './db.js';
 import { bumpAuthVersion, defaultPasswordCredentials, createPassword } from './auth.js';
 import { refundOrder, withConflictRetry } from './money.js';
 import { coreActions } from './handlers-core.js';
@@ -112,7 +112,7 @@ async function loadDaySummary(db, classId, date) {
     const key = s?.store_id || '';
     const e = byStore.get(key) || { storeName: storeById.get(key)?.name || '未命名', totalCents: 0, count: 0 };
     e.totalCents += Number(o.total_cents || 0); e.count++; byStore.set(key, e);
-    return { orderId: o.id, sessionId: o.session_id, seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', itemName: orderItems(o).map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、'), totalPrice: money(o.total_cents), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
+    return { orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || date, storeName: storeById.get(s?.store_id)?.name || '未指定店家', seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', itemName: orderItems(o).map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、'), lines: orderLines(o), note: o.note || '', totalPrice: money(o.total_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
   });
   return {
     date, sessions: sessions.map((s) => ({ sessionId: s.id, storeName: storeById.get(s.store_id)?.name || '', orderDate: s.order_date, cutoffTime: s.cutoff_iso, isOpen: Boolean(s.is_open), isTreat: Boolean(s.is_treat) })),

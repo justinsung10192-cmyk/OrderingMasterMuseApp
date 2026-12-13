@@ -252,7 +252,7 @@ export function computeOrderItems(menuItems, selections) {
       if (!o) throw appError('INVALID_INPUT', '客製選項資料不正確。');
       const priceCents = Number(o.priceCents ?? Math.round(Number(o.price || 0) * 100));
       if (!Number.isInteger(priceCents) || priceCents < 0) throw appError('INVALID_INPUT', '客製選項價格不正確。');
-      return { name: o.name, priceCents };
+      return { name: o.name, priceCents, group: String(o.group || '') };
     });
     const unitCents = Number(item.price_cents) + chosen.reduce((s, o) => s + o.priceCents, 0);
     if (!Number.isInteger(unitCents)) throw appError('INVALID_INPUT', '餐點金額不正確。');

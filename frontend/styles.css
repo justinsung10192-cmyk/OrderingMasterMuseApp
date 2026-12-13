@@ -317,3 +317,56 @@ body.modal-open{overflow:hidden}
  :root{--admin-tabs-h:56px}
  .sticky-toolbar{padding:6px}.sticky-toolbar .btn{min-height:48px}
 }
+
+/* 2026-12-14：核銷與訂單明細清楚呈現（備註／選項／狀態） */
+.verify-method{border-top:1px solid var(--line);padding:14px 0 4px;margin-top:14px}
+.verify-method h3{margin:0 0 10px;font-size:17px;color:var(--ink)}
+.verify-method-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.verify-method-actions .btn,.verify-input-row .btn{min-height:54px}
+.verify-input-row{display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:10px;align-items:center}
+.verify-input-row .field{margin:0;font-size:20px;font-weight:800;letter-spacing:.12em;text-align:center}
+#qr-reader{margin-top:10px}
+#verify-result{margin-top:18px;scroll-margin-top:calc(var(--header-h) + var(--admin-tabs-h) + 20px)}
+.verify-student{border:2px solid #b9dcc2;background:linear-gradient(160deg,#f0f8f1,#fffdf8);border-radius:18px;padding:16px;margin-bottom:16px}
+.verify-student-main{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:22px}
+.verify-seat{background:var(--ledger);color:#fff;border-radius:999px;padding:5px 14px;font-size:17px;font-weight:900}
+.verify-balances{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
+.verify-balances>div{background:#fff;border:1px solid var(--line);border-radius:14px;padding:12px}
+.verify-balances span{display:block;color:var(--muted);font-size:14px;font-weight:700}
+.verify-balances b{font-size:24px}
+.verify-balances .has-debt{border-color:#f2b8b5;background:#fff7f6}
+.verify-balances .has-debt b{color:#b91c1c}
+.verify-group{margin-top:18px}
+.verify-group>h3{font-size:18px;margin:0 0 10px}
+.order-card{border:1px solid var(--line);border-radius:18px;background:#fff;padding:15px;margin:0 0 12px;box-shadow:var(--shadow-sm);text-align:left}
+.order-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:6px}
+.order-card-title{display:flex;flex-direction:column;gap:2px;min-width:0;overflow-wrap:anywhere}
+.order-card-title b{font-size:17px}
+.order-card-title span{color:var(--muted);font-weight:700}
+.order-badges{display:flex;gap:6px;flex-wrap:wrap}
+.order-badge{display:inline-block;border-radius:999px;padding:5px 12px;font-size:14px;font-weight:900;white-space:nowrap}
+.order-badge.ok{background:#dff3e4;color:#17663a}
+.order-badge.warn{background:#fef0c7;color:#92580a}
+.order-badge.bad{background:#fde3e0;color:#b42318}
+.order-line{padding:10px 0;border-bottom:1px dashed var(--line)}
+.order-line:last-child{border-bottom:0}
+.order-line-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:17px;overflow-wrap:anywhere}
+.order-qty{color:var(--ledger);font-weight:900;white-space:nowrap}
+.order-line-price{display:flex;justify-content:space-between;gap:12px;margin-top:3px;flex-wrap:wrap}
+.order-options{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px}
+.option-tag{display:inline-flex;align-items:center;gap:4px;background:#eef6ff;border:1.5px solid #b9d4f5;color:#174a7c;border-radius:999px;padding:6px 12px;font-size:15px;font-weight:800;overflow-wrap:anywhere}
+.option-group{color:#52769c;font-weight:700}
+.order-note{display:flex;gap:10px;align-items:flex-start;background:#fff4d6;border:1.5px solid #f2c94c;border-radius:14px;padding:12px 14px;margin:12px 0;font-size:17px;font-weight:800;overflow-wrap:anywhere}
+.order-note-label{flex:none;background:#92580a;color:#fff;border-radius:999px;padding:3px 10px;font-size:14px}
+.order-total{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--line);padding-top:12px;margin-top:4px;font-size:17px}
+.order-outstanding{color:#b91c1c}
+.order-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-top:14px}
+.order-actions .btn{min-height:54px;width:100%}
+.session .order-note{margin:10px 0 0;font-size:15px}
+@media (max-width:520px){
+ .verify-method-actions{grid-template-columns:1fr}
+ .verify-input-row{grid-template-columns:minmax(0,1fr) 96px}
+ .verify-balances b{font-size:21px}
+ .order-card{padding:14px}
+ .order-actions{grid-template-columns:1fr}
+}

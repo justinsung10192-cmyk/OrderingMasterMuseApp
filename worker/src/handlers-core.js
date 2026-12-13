@@ -9,7 +9,7 @@
 //   同一 PIN 有多筆 Pending 時視為 ambiguous 而拒絕，必須改用 QR 或座號查詢；
 //   每筆紀錄失敗嘗試 >= 5 次即作廢；PIN 與 code 皆 5 分鐘效期、一次有效。
 import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, mondayOf, weekDates, isValidWeekLabel, parseCutoff, taipeiLocalToMs, computeOrderItems, reqStr, reqInt, reqId, reqMoney, reqBool, normalizeOptions, isValidDateStr, centsToDollars } from './lib.js';
-import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, outstandingCents, stmt } from './db.js';
+import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, orderLines, outstandingCents, stmt } from './db.js';
 import { createSession, destroySession, bumpAuthVersion, checkLoginLock, recordLoginFail, clearLoginFails, createPassword, verifyPassword, DEFAULT_PASSWORD } from './auth.js';
 import { settleOrder, refundOrder, topUp, settleCash, withConflictRetry } from './money.js';
 import { loadAnnualReportFull, computeDynamicAnnualReportFull } from './annual-report.js';
@@ -391,7 +391,7 @@ export const coreActions = {
       transactions: transactions.map((t) => ({ type: KIND_LABEL[t.kind] || t.kind, amount: money(t.amount_cents), amountCents: Number(t.amount_cents), note: t.note || '', timestamp: t.created_at })),
       orders: activeOrders.map((o) => {
         const items = orderItems(o);
-        return { orderId: o.id, sessionId: o.session_id, orderDate: o.order_date || '', storeName: o.store_name || '未指定店家', itemName: items.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、') || '（無餐點）', totalPrice: money(o.total_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
+        return { orderId: o.id, sessionId: o.session_id, orderDate: o.order_date || '', storeName: o.store_name || '未指定店家', itemName: items.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、') || '（無餐點）', lines: orderLines(o), note: o.note || '', totalPrice: money(o.total_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
       }),
     };
   },
@@ -748,7 +748,7 @@ export async function resolveContext(db, classId, userId) {
     const row = {
       orderId: o.id, sessionId: o.session_id, orderDate: o.order_date || '', storeName: o.store_name || '未指定店家',
       itemName: items.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、') || '（無餐點）',
-      lines: items.map((i) => ({ name: i.itemName || '', quantity: Number(i.quantity), unitPrice: money(i.unitPriceCents ?? Math.round(Number(i.unitPrice || 0) * 100)), options: (i.options || []).map((op) => ({ name: op.name, price: money(op.priceCents ?? Math.round(Number(op.price || 0) * 100)) })) })),
+      lines: orderLines(o),
       note: o.note || '', totalPrice: money(o.total_cents), paymentStatus: o.payment_status, pickupStatus: o.pickup_status, outstanding: money(outstanding),
     };
     if (o.order_date === today) todayOrders.push(row);

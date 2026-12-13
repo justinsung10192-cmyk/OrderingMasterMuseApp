@@ -54,6 +54,21 @@ export function publicUser(u) {
 export function orderItems(order) {
   try { const v = JSON.parse(order?.items_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
 }
+export function orderLines(order) {
+  return orderItems(order).map((i) => {
+    const quantity = Number(i.quantity || 0);
+    const unitPriceCents = Number(i.unitPriceCents ?? Math.round(Number(i.unitPrice || 0) * 100));
+    const lineTotalCents = Number(i.lineTotalCents ?? unitPriceCents * quantity);
+    return {
+      name: i.itemName || i.name || '未命名品項', quantity,
+      unitPrice: Math.round(unitPriceCents) / 100, lineTotal: Math.round(lineTotalCents) / 100,
+      options: (i.options || []).map((op) => ({
+        name: op.name || '', group: op.group || '',
+        price: Math.round(Number(op.priceCents ?? Math.round(Number(op.price || 0) * 100))) / 100,
+      })),
+    };
+  });
+}
 export function publicOrder(o) {
   return {
     orderId: o.id, sessionId: o.session_id, items: orderItems(o),
