@@ -853,6 +853,81 @@ function openWeekCutoffModal() {
     } catch (e) { btn.disabled = false; btn.textContent = '套用到這一週'; toast(e.message); }
   };
 }
+function openSettleWeekModal() {
+  const currentWeek = weekLabelOf(taipeiToday());
+  openModal(`<h2>週結算</h2>
+    <p class="muted">這會把該週所有未繳／部分繳費訂單標記為已結清，並優先扣錢包餘額。請先預覽，確認筆數與金額後才可結算。</p>
+    <label class="lbl">週別</label>
+    <div class="row"><input id="settle-week-label" class="field" value="${esc(currentWeek)}" placeholder="例如 2026-W51" style="flex:1;margin:0">
+    <button class="btn secondary" id="btn-settle-preview">預覽</button></div>
+    <div id="settle-preview" aria-live="polite"><p class="muted">尚未預覽，不能直接結算。</p></div>
+    <label class="row small" id="settle-future-wrap" hidden><input type="checkbox" id="settle-future-confirm"> 我知道這是未來週，仍要提前結算</label>
+    <button class="btn danger block cta" id="btn-settle-go" disabled>確認結算</button>
+    <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+  let preview = null;
+  const go = $('#btn-settle-go');
+  const futureWrap = $('#settle-future-wrap');
+  const futureConfirm = $('#settle-future-confirm');
+  const syncGo = () => {
+    go.disabled = !preview || !preview.unpaidOrders || (preview.isFutureWeek && !futureConfirm.checked);
+    go.textContent = preview?.unpaidOrders ? `確認結算 ${preview.unpaidOrders} 筆 · ${money(preview.outstandingAmount)}` : '確認結算';
+  };
+  const invalidate = () => {
+    preview = null;
+    futureWrap.hidden = true;
+    futureConfirm.checked = false;
+    $('#settle-preview').innerHTML = '<p class="muted">週別已變更，請重新預覽；未預覽不能結算。</p>';
+    syncGo();
+  };
+  $('#settle-week-label').oninput = invalidate;
+  futureConfirm.onchange = syncGo;
+  $('#btn-settle-preview').onclick = async () => {
+    const btn = $('#btn-settle-preview');
+    const weekLabel = $('#settle-week-label').value.trim();
+    if (!weekLabel) { toast('請輸入週別。'); return; }
+    btn.disabled = true; btn.textContent = '預覽中…';
+    $('#settle-preview').innerHTML = '<p class="muted">正在計算待結算筆數與金額…</p>';
+    try {
+      preview = await api('adminPreviewSettleWeek', { weekLabel });
+      futureWrap.hidden = !preview.isFutureWeek;
+      futureConfirm.checked = false;
+      const kind = preview.isFutureWeek ? '未來週' : preview.isCurrentWeek ? '本週' : '過去週';
+      $('#settle-preview').innerHTML = `
+        ${preview.isFutureWeek ? '<p class="status-pill warn">警告：這是未來週，場次尚未到訂餐日；提前結算會把預訂標記為已付。</p>' : ''}
+        <p><b>${esc(preview.weekLabel)}（${kind}）</b><br>${esc(preview.startDate)} 至 ${esc(preview.endDate)} · 場次 ${esc(preview.sessionCount)} 場</p>
+        ${preview.unpaidOrders ? `<p>待結算：<b>${esc(preview.unpaidOrders)} 筆</b>，共 <b>${money(preview.outstandingAmount)}</b>（${esc(preview.unpaidUsers)} 人）<br>
+        預計扣錢包 ${money(preview.walletUsedAmount)}，現金結清 ${money(preview.cashDueAmount)}。</p>` : '<p class="status-pill">這一週沒有待結算訂單，不需要結算。</p>'}`;
+    } catch (e) {
+      preview = null;
+      $('#settle-preview').innerHTML = `<p class="status-pill warn">${esc(e.message)}</p>`;
+    } finally {
+      btn.disabled = false; btn.textContent = '預覽';
+      syncGo();
+    }
+  };
+  go.onclick = async () => {
+    if (!preview?.unpaidOrders) return;
+    if (!confirm(`最後確認：結算 ${preview.weekLabel}（${preview.startDate} 至 ${preview.endDate}）共 ${preview.unpaidOrders} 筆、${money(preview.outstandingAmount)}？\n此操作會標記為已付並扣錢包 ${money(preview.walletUsedAmount)}。`)) return;
+    go.disabled = true; go.textContent = '結算中…';
+    try {
+      const r = await api('adminSettleWeek', {
+        weekLabel: preview.weekLabel, confirm: true,
+        expectedOrders: preview.unpaidOrders, expectedCents: preview.outstandingCents,
+        confirmFutureWeek: Boolean(preview.isFutureWeek && futureConfirm.checked),
+      });
+      closeModal();
+      toast(`週結算完成：${r.settledOrders} 筆、共 ${money(r.settledAmount)}。`);
+      await loadAdminTab('dashboard'); render();
+    } catch (e) {
+      toast(e.message);
+      preview = null;
+      $('#settle-preview').innerHTML = '<p class="status-pill warn">資料可能已變動，請重新預覽後再確認。</p>';
+      syncGo();
+    }
+  };
+  syncGo();
+}
+
 function openItemEditor(item, storeId) {
   const isNew = !item;
   let options = (item?.options || []).map((o) => ({ name: o.name || '', price: Number(o.priceCents ?? o.price ?? 0) / 100, required: Boolean(o.required), group: o.group || '' }));
@@ -1525,7 +1600,7 @@ document.addEventListener('click', async (e) => {
       downloadCsv(`orders-${d.date}.csv`, '日期,座號,姓名,品項,金額,付款狀態,取餐狀態', d.orders.map((o) => [d.date, o.seatNo, o.studentName, o.itemName, o.totalPrice, o.paymentStatus, o.pickupStatus]));
       toast('訂單 CSV 已下載。');
     }
-    else if (a === 'settle-week') { const w = prompt('週別（例如 2026-W51）', weekLabelOf(taipeiToday())); if (!w) return; const r = await api('adminSettleWeek', { weekLabel: w }); toast(`週結算完成：${r.settledOrders} 筆、共 $${r.settledAmount}。`); await loadAdminTab('dashboard'); render(); }
+    else if (a === 'settle-week') { openSettleWeekModal(); }
     else if (a === 'admin-order') {
       const date = prompt('補單日期（YYYY-MM-DD）', state.admin.dashboard?.date || taipeiToday()); if (!date) return;
       const sched = await api('adminGetWeekSchedule', { weekLabel: weekLabelOf(date) });

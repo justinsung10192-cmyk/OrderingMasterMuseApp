@@ -56,6 +56,39 @@ async function resolveUserBySeat(db, classId, raw) {
   throw appError('NOT_FOUND', '找不到此座號／學號的同學。');
 }
 
+async function loadSettleWeekPreview(db, classId, rawWeekLabel) {
+  const weekLabel = reqStr(rawWeekLabel, 12);
+  const dates = weekDates(weekLabel);
+  if (!isValidWeekLabel(weekLabel) || dates.length !== 7) throw appError('INVALID_INPUT', '週別不正確，請重新整理後再試。');
+  const canonicalWeekLabel = weekLabelOf(dates[0]);
+  const sessions = await qAll(db, 'SELECT id FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0', [classId, dates[0], dates[6]]);
+  const unpaid = await qAll(db, `SELECT o.id, o.user_id, o.total_cents, o.prior_paid_cents, u.wallet_balance_cents
+    FROM sessions s CROSS JOIN orders o ON o.session_id = s.id JOIN users u ON u.id = o.user_id
+    WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND s.is_deleted = 0 AND o.is_deleted = 0
+    AND o.payment_status IN ('UnpaidCash','PartiallyPaid') ORDER BY o.user_id, o.created_at`, [classId, dates[0], dates[6]]);
+  const outstandingByUser = new Map();
+  let outstandingCents = 0;
+  for (const o of unpaid) {
+    const outstanding = Math.max(0, Number(o.total_cents || 0) - Number(o.prior_paid_cents || 0));
+    outstandingCents += outstanding;
+    const cur = outstandingByUser.get(o.user_id) || { outstanding: 0, balance: Math.max(0, Number(o.wallet_balance_cents || 0)) };
+    cur.outstanding += outstanding;
+    outstandingByUser.set(o.user_id, cur);
+  }
+  let walletUsedCents = 0;
+  for (const v of outstandingByUser.values()) walletUsedCents += Math.min(v.balance, v.outstanding);
+  const today = taipeiDateString();
+  return {
+    weekLabel: canonicalWeekLabel, dates, startDate: dates[0], endDate: dates[6], today,
+    isFutureWeek: dates[0] > today, isCurrentWeek: dates[0] <= today && today <= dates[6],
+    sessionCount: sessions.length, unpaidOrders: unpaid.length, unpaidUsers: outstandingByUser.size,
+    outstandingCents, outstandingAmount: money(outstandingCents),
+    walletUsedCents, walletUsedAmount: money(walletUsedCents),
+    cashDueCents: outstandingCents - walletUsedCents, cashDueAmount: money(outstandingCents - walletUsedCents),
+    unpaid,
+  };
+}
+
 export const coreActions = {
   // ---- 公開 ----
   async getPublicConfig(_data, ctx) {
@@ -391,17 +424,22 @@ export const coreActions = {
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleCash', 'user', target.id, { settledCents });
     return { ok: true, settled: money(settledCents), walletUsed: money(walletUsedCents) };
   },
+  async adminPreviewSettleWeek(data, ctx) {
+    const { unpaid, ...preview } = await loadSettleWeekPreview(ctx.db, ctx.classId, data.weekLabel);
+    return { ok: true, ...preview };
+  },
   async adminSettleWeek(data, ctx) {
-    const weekLabel = reqStr(data.weekLabel, 12);
-    const dates = weekDates(weekLabel);
-    if (!isValidWeekLabel(weekLabel) || dates.length !== 7) throw appError('INVALID_INPUT', '週別不正確，請重新整理後再試。');
-    const canonicalWeekLabel = weekLabelOf(dates[0]);
-    const sessions = await qAll(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0', [ctx.classId, dates[0], dates[6]]);
-    if (!sessions.length) throw appError('NOT_FOUND', '該週沒有場次。');
-    const unpaid = await qAll(ctx.db, `SELECT o.id, o.user_id FROM sessions s CROSS JOIN orders o ON o.session_id = s.id
-      WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND s.is_deleted = 0 AND o.is_deleted = 0
-      AND o.payment_status IN ('UnpaidCash','PartiallyPaid')`, [ctx.classId, dates[0], dates[6]]);
+    const preview = await loadSettleWeekPreview(ctx.db, ctx.classId, data.weekLabel);
+    const { dates, canonicalWeekLabel, unpaid } = preview;
+    if (!preview.sessionCount) throw appError('NOT_FOUND', '該週沒有場次。');
     if (!unpaid.length) throw appError('NOT_FOUND', '該週沒有待結算的訂單。');
+    // 防誤按：結算必須先預覽並明確確認，且預覽後筆數/金額不可已變動。
+    if (data.confirm !== true || Number(data.expectedOrders) !== preview.unpaidOrders || Number(data.expectedCents) !== preview.outstandingCents) {
+      throw appError('SETTLE_CONFIRM_REQUIRED', '請先預覽待結算筆數與金額，確認後再結算；若資料已變動，請重新預覽。', 409);
+    }
+    if (preview.isFutureWeek && data.confirmFutureWeek !== true) {
+      throw appError('SETTLE_FUTURE_CONFIRM_REQUIRED', '這是未來週的結算，請再次確認真的要提前結算。', 409);
+    }
     const byUser = new Map();
     for (const o of unpaid) { if (!byUser.has(o.user_id)) byUser.set(o.user_id, []); byUser.get(o.user_id).push(o.id); }
     let settledCents = 0;

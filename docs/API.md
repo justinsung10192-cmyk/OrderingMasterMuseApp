@@ -31,7 +31,8 @@
 | `getWalletHistory` | S | 交易紀錄分頁（`offset`，每頁 50 筆）＋我的訂單 |
 | `adminTopUp` | A | 儲值（只抵已截止場次欠單，剩餘入錢包） |
 | `adminSettleCash` | A | 現金結清（優先以錢包餘額抵欠費） |
-| `adminSettleWeek` | A | 週結算 |
+| `adminPreviewSettleWeek` | A | 週結算預覽（週別/日期範圍/場次/待結算筆數與金額/錢包與現金拆分/是否未來週；不寫入） |
+| `adminSettleWeek` | A | 週結算；必須先預覽並帶 `confirm=true`、預期筆數/金額，未來週另需 `confirmFutureWeek=true`，資料變動會要求重新預覽 |
 | `adminManualBalance` | A | 手動調帳（調後餘額不可 < 0） |
 | `adminPartialPay` | A | 部分繳費（驗訂單歸屬與金額上限） |
 | `createVerification` | S | 產生 QR + 4 位 PIN（`{type: 'pay' \| 'pickup', sessionId?}`，5 分鐘效期） |

@@ -96,4 +96,9 @@ assert(app.includes('openWeekCutoffModal') && app.includes('openMoveSessionModal
 assert(!app.includes("prompt('整週截止時間"), '整週截止不可再用 prompt');
 assert(!app.includes("prompt('搬移到的新日期"), '搬移不可再用 prompt');
 
+assert(app.includes('openSettleWeekModal') && app.includes('adminPreviewSettleWeek'), '週結算須先預覽');
+assert(app.includes('我知道這是未來週') && app.includes('expectedCents'), '未來週結算須額外確認且綁預覽金額');
+assert(!app.includes("prompt('週別（例如"), '週結算不可再用 prompt 直接執行');
+assert(core.includes('SETTLE_CONFIRM_REQUIRED') && core.includes('SETTLE_FUTURE_CONFIRM_REQUIRED'), '後端須強制週結算確認');
+
 console.log('test-session-settings: PASS');

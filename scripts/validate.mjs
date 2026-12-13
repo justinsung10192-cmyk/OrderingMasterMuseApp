@@ -170,6 +170,10 @@ async function main() {
   // 現金結清：第一筆訂單已被儲值抵掉，改下新單（錢包 $25 抵、現金欠 $35）再結清
   const order4 = await must('placeOrder', { sessionId: sess3.sessionId, selections: [{ itemId: itemB.itemId, quantity: 1, optionIndexes: [] }] }, stu01, '再下單 $60（錢包抵 $25，現金欠 $35）');
   check('新單為部分繳費（現金欠 $35）', order4?.paymentStatus === 'PartiallyPaid', JSON.stringify(order4));
+  const settlePreview = await must('adminPreviewSettleWeek', { weekLabel }, adminToken, '週結算預覽（不寫入）');
+  check('週結算預覽含待結算筆數與金額', settlePreview?.unpaidOrders >= 1 && settlePreview?.outstandingCents >= 3500 && settlePreview?.dates?.length === 7, JSON.stringify(settlePreview));
+  await mustFail('adminSettleWeek', { weekLabel }, adminToken, '週結算未確認被拒（防誤按）', 'SETTLE_CONFIRM_REQUIRED');
+  await mustFail('adminSettleWeek', { weekLabel, confirm: true, expectedOrders: settlePreview.unpaidOrders, expectedCents: settlePreview.outstandingCents + 100 }, adminToken, '週結算預覽金額變動被拒', 'SETTLE_CONFIRM_REQUIRED');
   const settled = await must('adminSettleCash', { userId: u01.id, orderIds: [order4.orderId] }, adminToken, '管理員現金結清新單');
   check('結清金額 $35', Math.abs((settled?.settled || 0) - 35) < 0.01, JSON.stringify(settled));
 
