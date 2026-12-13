@@ -242,3 +242,24 @@ details.week summary{font-size:16px}
 .menu-add-row .field{flex:1 1 130px;margin:0}
 .empty-state{text-align:center;padding:28px 16px;border:1.5px dashed #c3d2c7;border-radius:18px;background:#fff}
 @media (max-width:480px){.menu-store-meta{white-space:normal;text-align:right}.menu-item-actions .btn{flex:1}}
+
+/* Install / notification guide */
+.status-pill{display:inline-block;border-radius:999px;padding:8px 14px;font-weight:800;font-size:14px;margin:6px 6px 10px 0}
+.status-pill.ok{background:var(--accent-soft);color:var(--accent)}
+.status-pill.warn{background:#fef0c7;color:#92580a}
+.guide-hint{border-left:6px solid var(--orange)}
+.guide-tabs{display:flex;gap:8px;overflow-x:auto;padding:4px 2px 10px;scrollbar-width:none}
+.guide-tabs::-webkit-scrollbar{display:none}
+.guide-tabs button{min-height:48px;border:1.5px solid var(--line);background:#fff;border-radius:999px;padding:10px 18px;font-size:15px;font-weight:800;white-space:nowrap;color:var(--ink-2)}
+.guide-tabs button.on{background:var(--ledger);color:#fff;border-color:var(--ledger)}
+.guide-steps{counter-reset:step;list-style:none;padding:0;margin:8px 0 18px}
+.guide-steps li{counter-increment:step;position:relative;padding:14px 16px 14px 62px;background:#fff;border:1px solid var(--line);border-radius:16px;margin-bottom:10px;font-size:16px;line-height:1.6}
+.guide-steps li::before{content:counter(step);position:absolute;left:14px;top:12px;width:36px;height:36px;border-radius:50%;background:var(--accent);color:#fff;font-weight:900;display:flex;align-items:center;justify-content:center}
+
+body.modal-open{overflow:hidden}
+.guide-head{position:sticky;top:-14px;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#fffdf8;padding:10px 0 6px;margin-bottom:6px}
+.guide-head h2{margin:0}
+.guide-close{width:48px;height:48px;min-width:48px;border-radius:50%;border:1.5px solid var(--line);background:#fff;font-size:28px;line-height:1;color:var(--ink-2)}
+.guide-kind-tabs button{flex:1}
+.guide-auto-actions{margin-top:14px}
+.guide-auto-actions .btn{flex:1;min-height:52px}

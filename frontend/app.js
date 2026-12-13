@@ -42,8 +42,8 @@ async function api(action, data = {}) {
 }
 function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; $('#toast-root').appendChild(t); setTimeout(() => t.remove(), 2600); }
 function loadScript(src) { return new Promise((resolve, reject) => { if ($(`script[src="${src}"]`)) return resolve(); const s = document.createElement('script'); s.src = src; s.onload = resolve; s.onerror = reject; document.head.appendChild(s); }); }
-function openModal(html) { $('#modal-root').innerHTML = `<div class="modal-backdrop" data-close><div class="modal">${html}</div></div>`; }
-function closeModal() { stopScanner(); $('#modal-root').innerHTML = ''; }
+function openModal(html) { $('#modal-root').innerHTML = `<div class="modal-backdrop" data-close><div class="modal" role="dialog" aria-modal="true">${html}</div></div>`; document.body.classList.add('modal-open'); }
+function closeModal() { stopScanner(); $('#modal-root').innerHTML = ''; document.body.classList.remove('modal-open'); }
 function stopScanner() { try { state.scanner && state.scanner.stop && state.scanner.stop(); } catch (_) {} state.scanner = null; if (state.qrTimer) { clearInterval(state.qrTimer); state.qrTimer = null; } }
 
 /* ---------- 登入 / 首次設定 ---------- */
@@ -63,6 +63,7 @@ function renderLogin() {
         <button class="btn block cta" id="btn-login">登入</button>
         <p class="small" style="margin-top:10px">首次登入請使用預設密碼，登入後系統會要求你修改。</p>
         <p class="small" id="login-err" style="color:#b91c1c"></p>
+        <div class="row"><button class="btn secondary" data-action="guide-install">釘選到桌面說明</button><button class="btn secondary" data-action="guide-notify">開啟通知說明</button></div>
       </div>
     </div>`;
   $('#btn-login').onclick = async () => {
@@ -74,7 +75,7 @@ function renderLogin() {
       if ($('#login-remember').checked) localStorage.setItem('meal.remember', JSON.stringify({ studentNo, password }));
       else localStorage.removeItem('meal.remember');
       if (r.user.mustChangePassword) { renderSetup(); return; }
-      await bootstrap(); navigate('order');
+      await bootstrap(); await navigate('order'); maybeAutoGuide();
     } catch (e) { $('#login-err').textContent = e.code ? e.message : '無法連線到伺服器，請檢查網路後再試。'; }
   };
   $('#login-pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btn-login').click(); });
@@ -100,7 +101,7 @@ function renderSetup() {
     if (pw !== pw2) { $('#setup-err').textContent = '兩次輸入的新密碼不一致。'; return; }
     try {
       const r = await api('completeSetup', { studentName: $('#setup-name').value.trim(), password: pw });
-      setToken(r.token); state.user = r.user; toast('設定完成，歡迎！'); await bootstrap(); navigate('order');
+      setToken(r.token); state.user = r.user; toast('設定完成，歡迎！'); await bootstrap(); await navigate('order'); maybeAutoGuide();
     } catch (e) { $('#setup-err').textContent = e.message; }
   };
 }
@@ -150,7 +151,7 @@ async function navigate(view) {
   if (view === 'vote') { if (!state.votes) state.votes = await api('getVotes').catch(loadErr); state.myRecos = await api('listRecommendations').catch(() => ({ recommendations: [] })); }
   if (view === 'wallet') { if (!state.wallet) state.wallet = await api('getWalletHistory').catch(loadErr); state.debts = await api('debtList').catch(() => ({ debts: [] })); }
   if (view === 'calendar') { state.calMonth = state.calMonth || new Date().toISOString().slice(0, 7); state.calendar = await api('calendarList', { month: state.calMonth }).catch(loadErr); state.myLeaves = await api('listLeave').catch(() => ({ leaves: [] })); }
-  if (view === 'settings' && !state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || [];
+  if (view === 'settings') { await refreshPushState(); if (!state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || []; }
   if (view === 'admin') await loadAdminTab(state.adminTab);
   render();
 }
@@ -235,6 +236,7 @@ async function shareWrappedCard() {
   const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 4000); toast('回顧卡已下載。');
 }
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.body.classList.contains('modal-open')) { closeModal(); return; }
   if (!document.body.classList.contains('wrapped-open')) return;
   if (e.key === 'Escape') closeWrapped();
   else if (e.key === 'ArrowRight') { wrappedIdx++; renderWrappedSlide(); }
@@ -252,7 +254,14 @@ function renderBulletin() {
       <p>${st.orderCount ? `最常訂 ${esc(st.topStore?.name || '—')} · 總消費 ${money(st.total)} · 第 ${esc(st.ranks?.orderCount?.rank ?? '—')} 名` : '看看全班今年的熱門店家與排行榜。'}</p></div>
       <button class="btn cta" data-wrapped="open">開始回顧</button></section>`;
   }
-  return html;
+  let hint = '';
+  try {
+    if (!isStandaloneApp() && !localStorage.getItem('meal.guideHintDismissed')) {
+      hint = `<section class="card guide-hint"><h2>把訂餐通釘選到桌面</h2><p class="muted">釘選後開啟更快，也才能在 iPhone 開啟訂餐與截止提醒通知。</p>
+        <div class="row"><button class="btn" data-action="guide-install">釘選說明</button><button class="btn secondary" data-action="guide-notify">通知說明</button><button class="btn secondary" data-action="guide-dismiss-hint">不用了</button></div></section>`;
+    }
+  } catch (_) {}
+  return hint + html;
 }
 function renderOrder() {
   const sessions = (state.boot?.sessions || []).filter((s) => s.isOpen);
@@ -491,14 +500,106 @@ function renderCalendar() {
     <h3>我的請假紀錄</h3>
     ${myLeaves.map((l) => `<p>${esc(l.leaveDate)} · ${esc(l.reason)}（${esc(l.status)}）</p>`).join('') || '<p class="muted">尚無請假申請。</p>'}</div>`}`;
 }
+
+/* ---------- 釘選桌面 / 通知教學 ---------- */
+function isStandaloneApp() {
+  return window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+function detectDeviceTab() {
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (isIOS) return /CriOS|EdgiOS|FxiOS/.test(ua) ? 'ios-other' : 'ios';
+  if (/Android/.test(ua)) return 'android';
+  return 'desktop';
+}
+function pushSupportState() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'unsupported';
+  const tab = detectDeviceTab();
+  if ((tab === 'ios' || tab === 'ios-other') && !isStandaloneApp()) return 'need-install';
+  if (Notification.permission === 'denied') return 'denied';
+  if (state.pushSubscribed) return 'on';
+  return 'off';
+}
+const PUSH_STATE_TEXT = {
+  on: '通知已開啟', off: '通知未開啟', denied: '瀏覽器已封鎖通知',
+  unsupported: '此瀏覽器不支援推播', 'need-install': '需先加入主畫面，再從桌面圖示開啟通知',
+};
+async function refreshPushState() {
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) { state.pushSubscribed = false; return; }
+    const reg = await navigator.serviceWorker.ready;
+    state.pushSubscribed = Boolean(await reg.pushManager.getSubscription());
+  } catch (_) { state.pushSubscribed = false; }
+}
+const GUIDE_STEPS = {
+  install: {
+    ios: ['用 Safari 開啟訂餐通網址（ordering-master.pages.dev）。', '點畫面下方（或上方）的「分享」按鈕。', '往下找，點「加入主畫面」。', '確認名稱是「訂餐通」，點右上角「新增」。', '回到桌面，點「訂餐通」圖示開啟——用桌面圖示開啟才算完成釘選。'],
+    'ios-other': ['iPhone/iPad 的 Chrome、Edge 等瀏覽器不能直接釘選，也不能開啟通知。', '先複製訂餐通網址，改用 Safari 開啟同一網址。', '在 Safari 點「分享」→「加入主畫面」→「新增」。', '之後都從桌面「訂餐通」圖示開啟，通知也要從圖示開啟才能設定。'],
+    android: ['用 Chrome 開啟訂餐通。', '點右上角選單「⋮」。', '點「安裝應用程式」或「加入主畫面」。', '點「安裝／新增」，桌面會出現「訂餐通」圖示。', '之後從桌面圖示開啟即可；若瀏覽器跳出安裝提示，也可以直接點安裝。'],
+    desktop: ['用 Chrome 或 Edge 開啟訂餐通。', '點網址列右邊的「安裝」圖示；或開選單找「安裝訂餐通／將此網站安裝為應用程式」。', '點「安裝」，桌面或程式清單會出現「訂餐通」。', '之後點該圖示開啟，就像一般 App。'],
+  },
+  notify: {
+    ios: ['需要 iOS/iPadOS 16.4 以上。', '先照「釘選到桌面說明」把訂餐通加入主畫面。', '從桌面「訂餐通」圖示開啟並登入（不要用 Safari 分頁）。', '到下方「設定」→「開啟通知」，跳出詢問時點「允許」。', '若曾拒絕：到 iOS「設定」→「通知」→「訂餐通」，開啟通知、橫幅與聲音；找不到訂餐通時，先確認是從主畫面圖示開啟且系統版本符合。'],
+    'ios-other': ['iOS 其他瀏覽器不能開啟訂餐通通知。', '先用 Safari 把訂餐通加入主畫面（見釘選說明）。', '從桌面圖示開啟、登入，到「設定」→「開啟通知」→「允許」。', '需要 iOS/iPadOS 16.4 以上。'],
+    android: ['登入後到「設定」→「開啟通知」，跳出詢問時點「允許」。', '若已封鎖：Chrome 選單 →「設定」→「網站設定」→ 找到訂餐通 →「通知」改為允許。', '或到 Android「設定」→「應用程式」→ Chrome／訂餐通 →「通知」開啟。', '回訂餐通設定頁再點一次「開啟通知」。'],
+    desktop: ['登入後到「設定」→「開啟通知」，跳出詢問時點「允許」。', '若已封鎖：點網址列左邊的網站設定圖示 →「通知」→ 改為「允許」。', '重新整理頁面後，再到設定頁點「開啟通知」。'],
+  },
+};
+let guideKind = 'install', guideTab = null, guideAuto = false;
+function openGuide(kind, tab, auto = false) {
+  guideKind = kind; guideAuto = auto; guideTab = tab || guideTab || detectDeviceTab();
+  const tabs = [['ios', 'iPhone/iPad Safari'], ['ios-other', 'iOS 其他瀏覽器'], ['android', 'Android'], ['desktop', '電腦']];
+  const steps = GUIDE_STEPS[kind][guideTab] || [];
+  const standalone = isStandaloneApp();
+  const pushState = pushSupportState();
+  openModal(`<div class="guide-head"><h2>${kind === 'install' ? '釘選到桌面說明' : '開啟通知說明'}</h2><button class="guide-close" data-close-btn aria-label="關閉說明">×</button></div>
+    <div class="guide-tabs guide-kind-tabs" role="tablist">
+      <button role="tab" aria-selected="${kind === 'install'}" class="${kind === 'install' ? 'on' : ''}" data-action="guide-kind" data-kind="install">釘選到桌面</button>
+      <button role="tab" aria-selected="${kind === 'notify'}" class="${kind === 'notify' ? 'on' : ''}" data-action="guide-kind" data-kind="notify">開啟通知</button>
+    </div>
+    ${kind === 'install' && standalone ? '<p class="status-pill ok">已從桌面圖示開啟，釘選完成。</p>' : ''}
+    ${kind === 'notify' ? `<p class="status-pill ${pushState === 'on' ? 'ok' : 'warn'}">目前狀態：${esc(PUSH_STATE_TEXT[pushState])}</p>
+      <p class="muted">通知用途：訂餐開始、截止前提醒、逾期欠繳催繳與行事曆提醒。可隨時在設定關閉；換手機或瀏覽器需重新開啟。系統遷移後舊訂閱已清零，所有人都要重新開啟一次。</p>` : '<p class="muted">釘選後桌面會出現「訂餐通」圖示。網頁不能自動替 iPhone 釘選，需照步驟手動加入。</p>'}
+    <div class="guide-tabs" role="tablist">${tabs.map(([id, label]) => `<button role="tab" aria-selected="${guideTab === id}" class="${guideTab === id ? 'on' : ''}" data-action="guide-tab" data-tab="${id}">${label}</button>`).join('')}</div>
+    <ol class="guide-steps">${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
+    ${kind === 'install' && typeof deferredInstallPrompt !== 'undefined' && deferredInstallPrompt ? '<button class="btn cta block" data-action="install-app">立即安裝</button>' : ''}
+    ${kind === 'notify' && pushState === 'off' ? '<button class="btn cta block" data-action="push-toggle">開啟通知</button>' : ''}
+    ${kind === 'notify' && pushState === 'on' ? '<button class="btn secondary block" data-action="push-toggle">關閉通知</button>' : ''}
+    ${kind === 'notify' && pushState === 'need-install' ? '<button class="btn cta block" data-action="guide-install">先看釘選到桌面說明</button>' : ''}
+    ${guideAuto ? '<div class="row guide-auto-actions"><button class="btn secondary" data-action="guide-snooze">稍後再說</button><button class="btn secondary" data-action="guide-never">不要再提醒</button></div>' : ''}
+    <button class="btn secondary block" data-close-btn style="margin-top:10px">關閉</button>`);
+  const cb = $('.guide-close'); if (cb) cb.focus({ preventScroll: true });
+}
+const GUIDE_VERSION = 1;
+async function maybeAutoGuide() {
+  try {
+    if (!state.user || state.user.mustChangePassword) return;
+    await refreshPushState();
+    if (isStandaloneApp() && pushSupportState() === 'on') return;
+    let rec = null;
+    try { rec = JSON.parse(localStorage.getItem('meal.guideAuto') || 'null'); } catch (_) {}
+    if (rec?.never && rec.v >= GUIDE_VERSION) return;
+    if (rec?.snoozeUntil && rec.snoozeUntil > Date.now()) return;
+    openGuide(isStandaloneApp() ? 'notify' : 'install', null, true);
+  } catch (_) {}
+}
+function guideAutoRecord(patch) {
+  try { localStorage.setItem('meal.guideAuto', JSON.stringify({ v: GUIDE_VERSION, ...patch })); } catch (_) {}
+}
 function renderSettings() {
   const isAdmin = state.user?.role === 'Admin';
   return `<div class="card"><h2>設定</h2>
     <p>帳號：${esc(state.user?.name)}（${esc(state.user?.seatNo || state.user?.studentNo)}）· 角色：${esc(state.user?.role)}</p>
     <button class="btn secondary block" data-action="change-name">修改姓名</button>
     <button class="btn secondary block" data-action="change-pw" style="margin-top:8px">修改密碼</button>
-    ${state.config?.pushConfigured ? '<button class="btn secondary block" data-action="push-toggle" style="margin-top:8px">開啟／關閉推播通知</button>' : '<p class="muted" style="margin-top:8px">推播尚未設定（伺服器未設定推播金鑰）。</p>'}
-    <button class="btn secondary block" data-action="install-app" id="btn-install-app" style="margin-top:8px;${typeof deferredInstallPrompt !== 'undefined' && deferredInstallPrompt ? '' : 'display:none'}">釘選到桌面（安裝 App）</button>
+    <h3>安裝與通知</h3>
+    <p class="status-pill ${isStandaloneApp() ? 'ok' : 'warn'}">${isStandaloneApp() ? '已從桌面圖示開啟' : '尚未從桌面圖示開啟（建議釘選到桌面）'}</p>
+    <p class="status-pill ${pushSupportState() === 'on' ? 'ok' : 'warn'}">通知狀態：${esc(PUSH_STATE_TEXT[pushSupportState()])}${state.config?.pushConfigured ? '' : '（伺服器推播尚未設定）'}</p>
+    <button class="btn block cta" data-action="guide-install">釘選到桌面說明</button>
+    <button class="btn secondary block cta" data-action="guide-notify" style="margin-top:10px">開啟通知說明</button>
+    ${pushSupportState() === 'on' ? '<button class="btn secondary block" data-action="push-toggle" style="margin-top:10px">關閉通知</button>'
+      : pushSupportState() === 'off' ? '<button class="btn block" data-action="push-toggle" style="margin-top:10px">開啟通知</button>'
+      : '<button class="btn secondary block" data-action="guide-notify" style="margin-top:10px">查看開啟方法</button>'}
     <button class="btn danger block" data-action="logout" style="margin-top:8px">登出</button>
     ${isAdmin ? `<p class="muted" style="margin-top:12px">管理員設定請到「管理」分頁。</p>` : ''}
     <h3>更新日誌</h3>
@@ -843,8 +944,8 @@ document.addEventListener('click', async (e) => {
     else if (w === 'share') { try { await shareWrappedCard(); } catch (err) { toast('分享失敗：' + err.message); } }
     return;
   }
-  const closeBtn = e.target.closest('[data-close], [data-close-btn]');
-  if (closeBtn) { closeModal(); return; }
+  const closeBtn = e.target.closest('[data-close-btn]');
+  if (closeBtn || e.target.classList?.contains('modal-backdrop')) { closeModal(); return; }
   const viewBtn = e.target.closest('[data-view]');
   if (viewBtn) { navigate(viewBtn.dataset.view); return; }
   const tabBtn = e.target.closest('[data-admin-tab]');
@@ -860,7 +961,14 @@ document.addEventListener('click', async (e) => {
   if (!act) return;
   const a = act.dataset.action;
   try {
-    if (a === 'menu-toggle') {
+    if (a === 'guide-install') openGuide('install');
+    else if (a === 'guide-notify') openGuide('notify');
+    else if (a === 'guide-tab') openGuide(guideKind, act.dataset.tab, guideAuto);
+    else if (a === 'guide-kind') openGuide(act.dataset.kind, guideTab, guideAuto);
+    else if (a === 'guide-snooze') { guideAutoRecord({ snoozeUntil: Date.now() + 7 * 86400000 }); closeModal(); }
+    else if (a === 'guide-never') { guideAutoRecord({ never: true }); closeModal(); }
+    else if (a === 'guide-dismiss-hint') { try { localStorage.setItem('meal.guideHintDismissed', '1'); } catch (_) {} render(); }
+    else if (a === 'menu-toggle') {
       const sid = act.dataset.store;
       if ((state.menuSearch || '').trim()) { state.menuSearchClosed.has(sid) ? state.menuSearchClosed.delete(sid) : state.menuSearchClosed.add(sid); }
       else { state.menuOpen.has(sid) ? state.menuOpen.delete(sid) : state.menuOpen.add(sid); }
@@ -915,15 +1023,15 @@ document.addEventListener('click', async (e) => {
     }
     else if (a === 'logout') { await api('logout').catch(() => {}); setToken(''); state.user = null; state.boot = null; renderLogin(); }
     else if (a === 'push-toggle') {
-      if (!('serviceWorker' in navigator) || !('PushManager' in window)) { toast('此瀏覽器不支援推播。'); return; }
+      if (pushSupportState() === 'denied' || pushSupportState() === 'unsupported' || pushSupportState() === 'need-install') { openGuide('notify'); return; }
       const reg = await navigator.serviceWorker.ready;
       const existing = await reg.pushManager.getSubscription();
-      if (existing) { await api('pushUnsubscribe', { endpoint: existing.endpoint }); await existing.unsubscribe(); toast('推播已關閉。'); }
+      if (existing) { await api('pushUnsubscribe', { endpoint: existing.endpoint }); await existing.unsubscribe(); state.pushSubscribed = false; toast('推播已關閉。'); closeModal(); render(); }
       else {
         const cfg = await api('getPublicConfig');
         if (!cfg.pushConfigured) { toast('伺服器尚未設定推播金鑰，請聯絡管理員。'); return; }
         const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(cfg.vapidPublicKey) });
-        await api('pushSubscribe', { endpoint: sub.endpoint, keys: sub.toJSON().keys }); toast('推播已開啟。');
+        await api('pushSubscribe', { endpoint: sub.endpoint, keys: sub.toJSON().keys }); state.pushSubscribed = true; toast('推播已開啟。'); closeModal(); render();
       }
     }
     else if (a === 'export-backup') { const b = await api('adminExportBackup', { page: 0, pageSize: 500 }); const blob = new Blob([JSON.stringify(b, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'ordering-backup.json'; link.click(); URL.revokeObjectURL(url); toast('備份已下載（共 ' + Object.values(b.tables || {}).reduce((n, rows) => n + (rows?.length || 0), 0) + ' 筆資料）。'); }
@@ -1013,7 +1121,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'push-status') { const r = await api('adminGetPushStatus'); $('#push-status').innerHTML = `<p>推播金鑰：${r.configured ? '已設定' : '未設定'} · 訂閱裝置 ${esc(r.deviceCount)} 台 · 訂閱人數 ${esc(r.userCount)} 位</p>`; }
     else if (a === 'reset-all') { const c = prompt('此操作會刪除所有訂單、場次與錢包紀錄，無法復原。若確定，請輸入 RESET-ALL'); if (c !== 'RESET-ALL') { toast('已取消。'); return; } await api('adminResetAllData', { confirm: 'RESET-ALL' }); toast('已清除全部資料。'); await bootstrap(); render(); }
     else if (a === 'leave-ok' || a === 'leave-no') { await api('adminResolveLeave', { id: act.dataset.id, approve: a === 'leave-ok' }); toast(a === 'leave-ok' ? '請假已批准，當日訂單已取消退費。' : '請假已拒絕。'); await loadAdminTab('leave'); render(); }
-    else if (a === 'install-app') { if (deferredInstallPrompt) { deferredInstallPrompt.prompt(); deferredInstallPrompt = null; } else toast('此裝置目前無法安裝，請用瀏覽器選單「加入主畫面」。'); }
+    else if (a === 'install-app') { if (deferredInstallPrompt) { deferredInstallPrompt.prompt(); deferredInstallPrompt = null; } else openGuide('install'); }
     else if (a === 'cal-prev' || a === 'cal-next') {
       const d = new Date(state.calMonth + '-01T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() + (a === 'cal-next' ? 1 : -1));
       state.calMonth = d.toISOString().slice(0, 7); state.calDate = null; await navigate('calendar');
@@ -1222,7 +1330,7 @@ document.addEventListener('visibilitychange', async () => { if (!document.hidden
   try { state.config = await api('getPublicConfig'); } catch (e) { $('#app').innerHTML = `<div class="main"><div class="card"><h2>無法連線</h2><p class="muted">後端 API 目前無法連線（${esc(e.message)}）。</p><button class="btn block" onclick="location.reload()">重新連線</button></div></div>`; return; }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   if (state.token) {
-    try { await bootstrap(); navigate('order'); return; } catch { setToken(''); }
+    try { await bootstrap(); await navigate('order'); maybeAutoGuide(); return; } catch { setToken(''); }
   }
   renderLogin();
 })();
