@@ -180,3 +180,7 @@
   未設定時明確報錯、不假裝運作；需使用者提供金鑰才能實際使用。
 - 無全域速率限制（建議 Cloudflare WAF／Rate Limiting，見 §4）。
 - 共用預設密碼 `lunch1234` 與記住密碼明文存 localStorage（照舊系統保留，見 §4）。
+
+## 場次大複查測試（2026-12-13）
+
+validate 131/131、parity 56/56、security 46/46、exception 379/379、load 通過、push 8/8、annual 14/14、session-modal/global-static/session-settings PASS。正式臨時帳號生命週期測試完成並清理至 baseline。

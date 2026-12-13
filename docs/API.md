@@ -93,3 +93,12 @@
 `CONFLICT`（409，並發衝突／重複）、`LOCKED`（429，登入鎖定）、`CUTOFF_PASSED`、`CLOSED`、
 `INSUFFICIENT_BALANCE`、`NOT_CONFIGURED`（AI／推播未設定）、`NOT_SUPPORTED`（501）。
 伺服器未預期錯誤一律回 500 通用訊息，不洩漏內部細節。
+
+## 場次設定補充（2026-12-13）
+
+- 週別與舊系統一致：W1 為 1 月 1 日所在週的週一（2026-12-14 = `2026-W51`）。週作用以日期範圍為準，涵蓋既有錯誤 `week_label`；不存在週別（如 `2026-W99`）回 `INVALID_INPUT`。
+- `adminSaveSession`：同店同日重複需 `allowDuplicate=true`，否則 `DUPLICATE_SESSION`；已有訂單且改店家／日期／請客需 `confirmExistingOrders=true`，否則 `CONFIRM_REQUIRED`；回傳 `menuCount`、`isHoliday`、`warnings`、`orderCount`。
+- `adminPublishWeek`：只公布今天起草稿；空菜單需 `confirmEmptyMenu=true`；回傳 published／skipped／push 統計。
+- `adminReopenSession`：重新開放已關閉場次；截止已過需 `confirmPastCutoff=true`。
+- `adminGetWeekSchedule`：回傳 dates、friendlyLabel、summary，場次含 status／menuCount／orderCount／isHoliday；店家含一般／每日菜單數。
+- 每日菜單：`adminImportMonthlyMenu` 與廠商 entries 匯入會建立草稿場次；`adminGetDailyMenus` 回傳 days 分組與空菜單場次數。
