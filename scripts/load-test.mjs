@@ -24,20 +24,18 @@ function taipeiToday(offsetDays = 0) {
   const now = Date.now() + 8 * 3600 * 1000;
   return new Date(now + offsetDays * 86400 * 1000).toISOString().slice(0, 10);
 }
-// 本週週別（與 worker/src/lib.js weekLabelOf 相同演算法：週一為週首，Wn 自每年第一個週一起算）
+// 本週週別（與 worker/src/lib.js weekLabelOf 相同演算法：週一為週首，W1 為 1 月 1 日所在週的週一）
 function weekLabelOf(dateStr) {
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   const day = dt.getUTCDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  dt.setUTCDate(dt.getUTCDate() + diff);
+  dt.setUTCDate(dt.getUTCDate() + (day === 0 ? -6 : 1 - day));
   const monday = dt.toISOString().slice(0, 10);
-  const jan1 = new Date(Date.UTC(y, 0, 1));
-  const jan1Day = jan1.getUTCDay();
-  const firstMonday = new Date(jan1);
-  firstMonday.setUTCDate(jan1.getDate() + (jan1Day === 0 ? 1 : jan1Day === 1 ? 0 : 8 - jan1Day));
-  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - firstMonday.getTime()) / (7 * 86400000)) + 1;
-  return `${y}-W${week}`;
+  const year = Number(monday.slice(0, 4));
+  const jan1 = new Date(Date.UTC(year, 0, 1));
+  jan1.setUTCDate(jan1.getUTCDate() + (1 - jan1.getUTCDay()));
+  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - jan1.getTime()) / (7 * 86400000)) + 1;
+  return `${year}-W${week}`;
 }
 function percentile(arr, p) {
   const a = [...arr].sort((x, y) => x - y);

@@ -88,12 +88,11 @@ function weekLabelOf(dateStr) {
   const day = dt.getUTCDay();
   dt.setUTCDate(dt.getUTCDate() + (day === 0 ? -6 : 1 - day));
   const monday = dt.toISOString().slice(0, 10);
-  const jan1 = new Date(Date.UTC(y, 0, 1));
-  const jan1Day = jan1.getUTCDay();
-  const firstMonday = new Date(jan1);
-  firstMonday.setUTCDate(jan1.getDate() + (jan1Day === 0 ? 1 : jan1Day === 1 ? 0 : 8 - jan1Day));
-  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - firstMonday.getTime()) / (7 * 86400000)) + 1;
-  return `${y}-W${week}`;
+  const year = Number(monday.slice(0, 4));
+  const jan1 = new Date(Date.UTC(year, 0, 1));
+  jan1.setUTCDate(jan1.getUTCDate() + (1 - jan1.getUTCDay()));
+  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - jan1.getTime()) / (7 * 86400000)) + 1;
+  return `${year}-W${week}`;
 }
 function execSql(sql, file = '/tmp/health-exc/exc-reset.sql') {
   writeFileSync(file, sql);
@@ -256,9 +255,9 @@ async function main() {
     return r;
   }
   async function newSession(storeId, date = tomorrow, cutoff = '23:59') {
-    const s = await gas('adminSaveSession', { storeId, orderDate: date, cutoffTime: cutoff }, adminToken);
+    const s = await gas('adminSaveSession', { storeId, orderDate: date, cutoffTime: cutoff, allowDuplicate: true, confirmExistingOrders: true }, adminToken);
     if (!s.ok) throw new Error(`newSession failed ${s.raw}`);
-    await gas('adminPublishWeek', { weekLabel: weekLabelOf(date) }, adminToken);
+    await gas('adminPublishWeek', { weekLabel: weekLabelOf(date), confirmEmptyMenu: true }, adminToken);
     return s.data.sessionId;
   }
 
@@ -530,7 +529,7 @@ async function main() {
   for (const [label, t] of [['24:00', '24:00'], ['23:60', '23:60'], ['99:99', '99:99'], ['abc', 'abc'], ['25:61', '25:61']]) {
     expectFail(`場次截止時間 ${label} 應被拒`, await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: tomorrow, cutoffTime: t }, adminToken));
   }
-  const emptyCutoff = await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: tomorrow, cutoffTime: '' }, adminToken);
+  const emptyCutoff = await gas('adminSaveSession', { storeId: storeX.storeId, orderDate: tomorrow, cutoffTime: '', allowDuplicate: true }, adminToken);
   expectOk('場次截止時間空字串預設當天 10:00', emptyCutoff);
   const emptySched = await gas('adminGetWeekSchedule', { weekLabel: emptyCutoff.data?.weekLabel }, adminToken);
   const emptySession = (emptySched.data?.sessions || []).find((x) => x.sessionId === emptyCutoff.data?.sessionId);

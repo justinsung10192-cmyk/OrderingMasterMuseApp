@@ -20,7 +20,7 @@ const TEACHER_ALLOWED = new Set([
 ]);
 const ADMIN = new Set([
   'adminSaveSession', 'adminUpdateSessionCutoff', 'adminUpdateSessionDate', 'adminSetWeekCutoff',
-  'adminCloseSession', 'adminDeleteSession', 'adminPublishWeek', 'adminSetHoliday', 'adminRemoveHoliday',
+  'adminCloseSession', 'adminReopenSession', 'adminDeleteSession', 'adminPublishWeek', 'adminSetHoliday', 'adminRemoveHoliday',
   'adminGetWeekSchedule', 'adminCatalog', 'adminSaveStore', 'adminDeleteStore', 'adminSaveMenuItem',
   'adminDeleteMenuItem', 'adminSetItemActive', 'adminBatchSaveMenuItems', 'adminBatchAdjustPrice',
   'adminTopUp', 'adminSettleCash', 'adminPartialPay', 'adminSettleWeek', 'adminManualBalance',
@@ -114,7 +114,9 @@ async function runCron(env) {
   if (result.pushConfigured) {
     try {
       // 1) 訂餐開始（已開放但未通知）
-      const startSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND start_notice_sent = 0 AND cutoff_at >= ? ORDER BY cutoff_at ASC LIMIT 50', [now - 24 * 3600 * 1000]);
+      const startSessions = await qAll(db, `SELECT s.* FROM sessions s WHERE s.is_open = 1 AND s.closed_at IS NULL AND s.is_deleted = 0 AND s.start_notice_sent = 0 AND s.cutoff_at > ? AND s.order_date >= ?
+          AND EXISTS (SELECT 1 FROM menu_items mi WHERE mi.class_id = s.class_id AND mi.store_id = s.store_id AND mi.is_deleted = 0 AND mi.is_active = 1 AND (mi.menu_date = '1970-01-01' OR mi.menu_date = s.order_date))
+          ORDER BY s.cutoff_at ASC LIMIT 50`, [now, taipeiDateString(now)]);
       for (const s of startSessions) {
         const store = await qOne(db, 'SELECT name FROM stores WHERE id = ?', [s.store_id]);
         await sendPushToClass(db, env, s.class_id, { title: '訂餐開始囉！', body: `「${store?.name || '訂餐'}」${s.order_date} 已開放訂餐。`, url: '/' });
@@ -123,7 +125,7 @@ async function runCron(env) {
       }
       // 2) 即將截止（1 小時內）
       const horizon = now + 60 * 60 * 1000;
-      const cutoffSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND is_deleted = 0 AND cutoff_reminder_sent = 0 AND cutoff_at <= ? AND cutoff_at >= ?', [horizon, now]);
+      const cutoffSessions = await qAll(db, 'SELECT * FROM sessions WHERE is_open = 1 AND closed_at IS NULL AND is_deleted = 0 AND cutoff_reminder_sent = 0 AND cutoff_at <= ? AND cutoff_at > ?', [horizon, now]);
       const userIds = new Set();
       for (const s of cutoffSessions) {
         const orders = await qAll(db, 'SELECT user_id FROM orders WHERE session_id = ? AND is_deleted = 0', [s.id]);
@@ -195,7 +197,7 @@ async function runCron(env) {
   //    尚未產生的場次補產生（放假除外、已有場次不重複、is_open=1、start_notice_sent=1）。
   //    邏輯對照 adminSaveRecurring 的展開迴圈；不依賴 VAPID，每小時都跑。
   try {
-    const recurring = await qAll(db, 'SELECT r.* FROM recurring_menu r JOIN stores st ON st.class_id = r.class_id AND st.id = r.store_id WHERE r.is_active = 1 AND st.is_deleted = 0');
+    const recurring = await qAll(db, 'SELECT r.* FROM recurring_menu r JOIN stores st ON st.class_id = r.class_id AND st.id = r.store_id WHERE r.is_active = 1 AND st.is_deleted = 0 AND st.is_active = 1');
     if (recurring.length) {
       const holidays = await qAll(db, 'SELECT class_id, holiday_date FROM holidays WHERE holiday_date >= ?', [taipeiDateString(now)]);
       const holidaySet = new Set(holidays.map((h) => `${h.class_id}:${h.holiday_date}`));

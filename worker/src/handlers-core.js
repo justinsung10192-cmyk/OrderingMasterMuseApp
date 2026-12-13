@@ -8,7 +8,7 @@
 //   解析時先以 code_hash 或 pin_hash 找「該筆」紀錄，再比對 user_id；
 //   同一 PIN 有多筆 Pending 時視為 ambiguous 而拒絕，必須改用 QR 或座號查詢；
 //   每筆紀錄失敗嘗試 >= 5 次即作廢；PIN 與 code 皆 5 分鐘效期、一次有效。
-import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, mondayOf, weekDates, parseCutoff, taipeiLocalToMs, computeOrderItems, reqStr, reqInt, reqId, reqMoney, reqBool, normalizeOptions, isValidDateStr, centsToDollars } from './lib.js';
+import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, mondayOf, weekDates, isValidWeekLabel, parseCutoff, taipeiLocalToMs, computeOrderItems, reqStr, reqInt, reqId, reqMoney, reqBool, normalizeOptions, isValidDateStr, centsToDollars } from './lib.js';
 import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, outstandingCents, stmt } from './db.js';
 import { createSession, destroySession, bumpAuthVersion, checkLoginLock, recordLoginFail, clearLoginFails, createPassword, verifyPassword, DEFAULT_PASSWORD } from './auth.js';
 import { settleOrder, refundOrder, topUp, settleCash, withConflictRetry } from './money.js';
@@ -37,8 +37,9 @@ async function loadOrderContext(db, ctx, sessionId) {
   if (!session) throw appError('NOT_FOUND', '找不到場次。');
   if (!session.is_open) throw appError('CLOSED', '此場次尚未開放或已結束。');
   if (session.order_date < taipeiDateString()) throw appError('CLOSED', '此場次日期已過，無法訂餐。');
-  if (session.cutoff_at < nowMs()) throw appError('CUTOFF_PASSED', '已超過截止時間，無法修改訂單。');
+  if (session.cutoff_at <= nowMs()) throw appError('CUTOFF_PASSED', '已超過截止時間，無法修改訂單。');
   const menuItems = await loadMenuItems(db, ctx.classId, session.store_id, session.order_date);
+  if (!menuItems.length) throw appError('MENU_EMPTY', '此場次尚未設定菜單，請等管理員補上品項後再訂餐。');
   return { session, menuItems };
 }
 async function resolveUserBySeat(db, classId, raw) {
@@ -136,9 +137,15 @@ export const coreActions = {
     const voteWeek = nextWeekLabel();
     const today = taipeiDateString();
     const from = new Date(today + 'T00:00:00Z'); from.setUTCDate(from.getUTCDate() - 7);
+    const sessionFrom = today;
     const to = new Date(today + 'T00:00:00Z'); to.setUTCDate(to.getUTCDate() + 21);
     const [sessions, myOrders, stores, myVotes, allVotes, holidays, announcement, annualReport] = await Promise.all([
-      qAll(ctx.db, `SELECT s.*, st.name AS store_name FROM sessions s JOIN stores st ON st.id = s.store_id WHERE s.class_id = ? AND s.is_deleted = 0 AND s.order_date >= ? AND s.order_date <= ? ORDER BY s.order_date ASC, s.cutoff_at ASC LIMIT 200`, [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
+      qAll(ctx.db, `SELECT s.*, st.name AS store_name, st.is_active AS store_is_active,
+          (SELECT COUNT(*) FROM menu_items mi WHERE mi.class_id = s.class_id AND mi.store_id = s.store_id AND mi.is_deleted = 0 AND mi.is_active = 1 AND (mi.menu_date = '1970-01-01' OR mi.menu_date = s.order_date)) AS menu_count,
+          EXISTS (SELECT 1 FROM holidays h WHERE h.class_id = s.class_id AND h.holiday_date = s.order_date) AS is_holiday
+        FROM sessions s JOIN stores st ON st.id = s.store_id
+        WHERE s.class_id = ? AND s.is_deleted = 0 AND s.is_open = 1 AND s.closed_at IS NULL AND s.order_date >= ? AND s.order_date <= ?
+        ORDER BY s.order_date ASC, s.cutoff_at ASC, s.created_at ASC LIMIT 200`, [classId, sessionFrom, to.toISOString().slice(0, 10)]),
       // CROSS JOIN 固定由日期窗內場次驅動（每場次以 unique index 查本人訂單）；
       // 原寫法 planner 改掃本人全部歷史訂單，三學年資料實測 4.1ms -> 0.3ms。
       qAll(ctx.db, `SELECT o.* FROM sessions s CROSS JOIN orders o ON o.session_id = s.id WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND o.class_id = ? AND o.user_id = ? AND o.is_deleted = 0 ORDER BY o.created_at DESC LIMIT 100`, [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10), classId, user.id]),
@@ -155,7 +162,11 @@ export const coreActions = {
     for (const v of allVotes) tally[String(v.store_id)] = (tally[String(v.store_id)] || 0) + 1;
     return {
       user: publicUser(user), isAdmin: user.role === 'Admin', pureBalanceMode, announcement, annualReport,
-      sessions: sessions.map((s) => ({ sessionId: s.id, storeId: s.store_id, storeName: s.store_name, orderDate: s.order_date, cutoffTime: s.cutoff_iso, weekLabel: s.week_label, isOpen: Boolean(s.is_open), isTreat: Boolean(s.is_treat), treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents) })),
+      sessions: sessions.map((s) => {
+        const menuCount = Number(s.menu_count || 0);
+        const cutoffPassed = Number(s.cutoff_at) <= nowMs();
+        return { sessionId: s.id, storeId: s.store_id, storeName: s.store_name, storeIsActive: Boolean(s.store_is_active), orderDate: s.order_date, cutoffTime: s.cutoff_iso, weekLabel: weekLabelOf(s.order_date), isOpen: Boolean(s.is_open), isClosed: Boolean(s.closed_at), isTreat: Boolean(s.is_treat), treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents), menuCount, hasMenu: menuCount > 0, isHoliday: Boolean(s.is_holiday), cutoffPassed, status: cutoffPassed ? 'cutoff' : 'open', statusLabel: cutoffPassed ? '已截止' : '開放中', canOrder: !cutoffPassed && menuCount > 0 };
+      }),
       orders: myOrders.map(publicOrder),
       stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active) })),
       voteWeek, votesPerWeek: Number(classRow.votes_per_week ?? VOTES_PER_WEEK),
@@ -167,18 +178,21 @@ export const coreActions = {
     const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
     if (!session) throw appError('NOT_FOUND', '找不到場次。');
     if (!session.is_open && ctx.user.role !== 'Admin') throw appError('CLOSED', '此場次尚未開放。');
-    const [store, menuItems, existingOrder, classRow] = await Promise.all([
+    const [store, menuItems, existingOrder, classRow, holiday] = await Promise.all([
       qOne(ctx.db, 'SELECT * FROM stores WHERE id = ?', [session.store_id]),
       loadMenuItems(ctx.db, ctx.classId, session.store_id, session.order_date),
       qOne(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND user_id = ? AND is_deleted = 0', [session.id, ctx.user.id]),
       getClass(ctx.db, ctx.classId),
+      qOne(ctx.db, 'SELECT id FROM holidays WHERE class_id = ? AND holiday_date = ?', [ctx.classId, session.order_date]),
     ]);
+    const cutoffPassed = Number(session.cutoff_at) <= nowMs();
+    const status = session.closed_at ? 'closed' : !session.is_open ? 'draft' : cutoffPassed ? 'cutoff' : 'open';
     return {
       sessionId: session.id, storeId: session.store_id, storeName: store?.name || '未命名店家',
-      orderDate: session.order_date, cutoffTime: session.cutoff_iso, weekLabel: session.week_label,
-      isOpen: Boolean(session.is_open), isTreat: Boolean(session.is_treat),
+      orderDate: session.order_date, cutoffTime: session.cutoff_iso, weekLabel: weekLabelOf(session.order_date),
+      isOpen: Boolean(session.is_open), isClosed: Boolean(session.closed_at), storeIsActive: Boolean(store?.is_active), isHoliday: Boolean(holiday), menuCount: menuItems.length, hasMenu: menuItems.length > 0, cutoffPassed, status, statusLabel: status === 'closed' ? '已關閉' : status === 'draft' ? '草稿' : status === 'cutoff' ? '已截止' : '開放中', canOrder: status === 'open' && menuItems.length > 0, isTreat: Boolean(session.is_treat),
       treatCap: money(session.treat_cap_cents), treatUsed: money(session.treat_used_cents),
-      treatRemaining: money(session.treat_cap_cents),
+      treatRemaining: money(Math.max(0, Number(session.treat_cap_cents || 0) - Number(existingOrder?.treat_covered_cents || 0))), treatCapPerPerson: money(session.treat_cap_cents),
       pureBalanceMode: Boolean(classRow.pure_balance_mode), walletBalance: money(ctx.user.wallet_balance_cents),
       menuItems: menuItems.map((m) => ({ itemId: m.id, name: m.name, dish: m.dish, price: money(m.price_cents), priceCents: m.price_cents, vegetarian: m.is_vegetarian, options: m.options.map((o, i) => ({ index: i, name: o.name, price: money(o.priceCents ?? Math.round(Number(o.price || 0) * 100)), priceCents: o.priceCents ?? Math.round(Number(o.price || 0) * 100), required: Boolean(o.required), group: String(o.group || '') })) })),
       existingOrder: existingOrder ? publicOrder(existingOrder) : null,
@@ -263,7 +277,7 @@ export const coreActions = {
     if (!session) throw appError('NOT_FOUND', '找不到場次。');
     if (!session.is_open) throw appError('CLOSED', '此場次尚未開放或已結束。');
     if (session.order_date < taipeiDateString()) throw appError('CLOSED', '此場次日期已過，無法刪除訂單。');
-    if (session.cutoff_at < nowMs()) throw appError('CUTOFF_PASSED', '已超過截止時間，無法刪除訂單。');
+    if (session.cutoff_at <= nowMs()) throw appError('CUTOFF_PASSED', '已超過截止時間，無法刪除訂單。');
     const existing = await qOne(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND user_id = ? AND is_deleted = 0', [session.id, ctx.user.id]);
     if (!existing) throw appError('NOT_FOUND', '找不到訂單。');
     const result = await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: ctx.user.id, orderId: existing.id }));
@@ -292,7 +306,7 @@ export const coreActions = {
         orderDate: session.order_date, cutoffTime: session.cutoff_iso,
         pureBalanceMode: Boolean(classRow.pure_balance_mode), walletBalance: money(user.wallet_balance_cents),
         isTreat: Boolean(session.is_treat), treatCap: money(session.treat_cap_cents), treatUsed: money(session.treat_used_cents),
-        treatRemaining: money(session.treat_cap_cents),
+        treatRemaining: money(Math.max(0, Number(session.treat_cap_cents || 0) - Number(existing?.treat_covered_cents || 0))), treatCapPerPerson: money(session.treat_cap_cents), menuCount: menuItems.length, hasMenu: menuItems.length > 0,
         menuItems: menuItems.map((m) => ({ itemId: m.id, name: m.name, dish: m.dish, price: money(m.price_cents), priceCents: m.price_cents, options: m.options.map((o, i) => ({ index: i, name: o.name, price: money(o.priceCents ?? Math.round(Number(o.price || 0) * 100)), priceCents: o.priceCents ?? Math.round(Number(o.price || 0) * 100), required: Boolean(o.required), group: String(o.group || '') })) })),
         existingOrder: existing ? publicOrder(existing) : null,
       },
@@ -379,13 +393,14 @@ export const coreActions = {
   },
   async adminSettleWeek(data, ctx) {
     const weekLabel = reqStr(data.weekLabel, 12);
-    if (!/^\d{4}-W\d{1,2}$/.test(weekLabel)) throw appError('INVALID_INPUT', '週別格式不正確。');
-    const sessions = await qAll(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND week_label = ? AND is_deleted = 0', [ctx.classId, weekLabel]);
+    const dates = weekDates(weekLabel);
+    if (!isValidWeekLabel(weekLabel) || dates.length !== 7) throw appError('INVALID_INPUT', '週別不正確，請重新整理後再試。');
+    const canonicalWeekLabel = weekLabelOf(dates[0]);
+    const sessions = await qAll(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0', [ctx.classId, dates[0], dates[6]]);
     if (!sessions.length) throw appError('NOT_FOUND', '該週沒有場次。');
-    // CROSS JOIN 由該週場次驅動，避免掃全部未結清歷史訂單（三學年實測 5.8ms -> 0.6ms）
     const unpaid = await qAll(ctx.db, `SELECT o.id, o.user_id FROM sessions s CROSS JOIN orders o ON o.session_id = s.id
-      WHERE s.class_id = ? AND s.week_label = ? AND s.is_deleted = 0 AND o.is_deleted = 0
-      AND o.payment_status IN ('UnpaidCash','PartiallyPaid')`, [ctx.classId, weekLabel]);
+      WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND s.is_deleted = 0 AND o.is_deleted = 0
+      AND o.payment_status IN ('UnpaidCash','PartiallyPaid')`, [ctx.classId, dates[0], dates[6]]);
     if (!unpaid.length) throw appError('NOT_FOUND', '該週沒有待結算的訂單。');
     const byUser = new Map();
     for (const o of unpaid) { if (!byUser.has(o.user_id)) byUser.set(o.user_id, []); byUser.get(o.user_id).push(o.id); }
@@ -396,8 +411,8 @@ export const coreActions = {
         settledCents += r.settledCents;
       }
     }
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleWeek', 'week', weekLabel, { settledCents });
-    return { ok: true, weekLabel, settledOrders: unpaid.length, settledAmount: money(settledCents) };
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleWeek', 'week', canonicalWeekLabel, { settledCents, settledOrders: unpaid.length });
+    return { ok: true, weekLabel: canonicalWeekLabel, dates, settledOrders: unpaid.length, settledAmount: money(settledCents) };
   },
   async adminManualBalance(data, ctx) {
     const amountCents = reqMoney(data.amount, { allowNegative: true, min: -10000000, name: '調整金額' });
@@ -536,7 +551,8 @@ export const coreActions = {
     ]);
     const tally = {};
     for (const v of allVotes) tally[String(v.store_id)] = (tally[String(v.store_id)] || 0) + 1;
-    return { weekLabel, votesPerWeek: limit, myVotes: myVotes.map((v) => String(v.store_id)), tally, stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active) })) };
+    const dates = weekDates(weekLabel);
+    return { weekLabel, dates, startDate: dates[0], endDate: dates[6], dateRangeLabel: `${dates[0].slice(5).replace('-', '/')}–${dates[6].slice(5).replace('-', '/')}`, votesPerWeek: limit, myVotes: myVotes.map((v) => String(v.store_id)), tally, stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active) })) };
   },
   async castVote(data, ctx) {
     const weekLabel = nextWeekLabel();

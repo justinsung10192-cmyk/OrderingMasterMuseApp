@@ -263,3 +263,57 @@ body.modal-open{overflow:hidden}
 .guide-kind-tabs button{flex:1}
 .guide-auto-actions{margin-top:14px}
 .guide-auto-actions .btn{flex:1;min-height:52px}
+
+/* 2026-12-13：常用按鈕移到上方 + sticky 工具列，減少長頁捲動 */
+:root{--header-h:76px;--admin-tabs-h:62px}
+.header{padding-top:calc(8px + env(safe-area-inset-top,0px));padding-bottom:9px}
+.header-row{display:flex;align-items:center;gap:10px;min-width:0}
+.header-title{min-width:0;flex:0 1 auto}
+.header h1{font-size:20px;white-space:nowrap}
+.header .sub{max-width:22vw}
+.header .wallet{margin:0 0 0 auto;min-height:44px;padding:6px 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.header .wallet b{font-size:18px}
+.refresh-btn{flex:none;padding:10px 14px}
+.sticky-toolbar{position:sticky;top:calc(var(--header-h) + 8px);z-index:18;display:flex;gap:8px;align-items:center;
+ overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none;
+ background:rgba(255,253,248,.96);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+ border:1px solid var(--line);border-radius:18px;padding:8px;margin:0 0 12px;box-shadow:0 8px 24px rgba(30,50,40,.12)}
+.sticky-toolbar::-webkit-scrollbar{display:none}
+.sticky-toolbar .btn{flex:none;min-height:48px;padding:10px 16px;white-space:nowrap}
+.sticky-toolbar .field{flex:1 0 190px;min-height:48px;margin:0}
+.sticky-toolbar .toolbar-month{flex:0 0 158px}
+.admin-tabs{position:sticky;top:calc(var(--header-h) + 6px);z-index:19;background:rgba(247,243,234,.96);
+ backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:18px;padding:6px;margin-bottom:8px;
+ box-shadow:0 8px 24px rgba(30,50,40,.1)}
+.admin-toolbar{top:calc(var(--header-h) + var(--admin-tabs-h) + 12px);z-index:18}
+.scroll-anchor{scroll-margin-top:calc(var(--header-h) + var(--admin-tabs-h) + 92px)}
+.compact-card{padding:14px 16px}
+.compact-row{padding:12px 14px;margin-bottom:8px}
+.compact-details{padding:8px 16px}
+.compact-details>summary{min-height:52px;font-weight:900;font-size:16px;cursor:pointer;display:flex;align-items:center}
+.card.compact-details>summary{font-size:18px}
+.wrapped-entry.compact-entry{padding:18px 20px}
+.wrapped-entry.compact-entry h2{font-size:clamp(22px,6vw,28px)}
+.schedule-day{border:1px solid var(--line);border-radius:16px;background:#fff;padding:6px 12px 12px;margin:10px 0}
+.schedule-day>summary{min-height:52px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;font-weight:800}
+.session-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding:10px 0}
+.session-row-main{flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
+.session-row-actions{display:flex;gap:6px;overflow-x:auto;max-width:100%;padding-bottom:2px}
+.session-row-actions .btn{flex:none}
+.session.is-cutoff{opacity:.72}
+.session.is-empty-menu,.session-row.is-empty-menu{border-color:#f2b8b5;background:#fff7f6}
+.schedule-day-actions .btn{flex:1}
+.date-group{border-top:1px solid var(--line);padding:4px 0}
+.date-group>summary{min-height:48px}
+@media (max-width:520px){
+ .header .sub{display:none}.header h1{font-size:18px}.header .wallet{font-size:13px;padding:6px 9px}.header .wallet b{font-size:16px}
+ .refresh-btn{padding:9px 10px;font-size:14px}
+ .sticky-toolbar{margin-left:-4px;margin-right:-4px;border-radius:16px}
+ .sticky-toolbar .btn{padding:10px 13px;font-size:15px}
+ .session-row-actions{width:100%}
+ .session-row-actions .btn{flex:1}
+}
+@media (max-height:500px) and (orientation:landscape){
+ :root{--admin-tabs-h:56px}
+ .sticky-toolbar{padding:6px}.sticky-toolbar .btn{min-height:48px}
+}

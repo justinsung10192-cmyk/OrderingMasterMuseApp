@@ -40,20 +40,18 @@ function taipeiToday(offsetDays = 0) {
   const d = new Date(now + offsetDays * 86400 * 1000);
   return d.toISOString().slice(0, 10);
 }
-// 本週週別（與 worker/src/lib.js weekLabelOf 相同演算法：週一為週首，Wn 自每年第一個週一起算）
+// 本週週別（與 worker/src/lib.js weekLabelOf 相同演算法：週一為週首，W1 為 1 月 1 日所在週的週一）
 function weekLabelOf(dateStr) {
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   const day = dt.getUTCDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  dt.setUTCDate(dt.getUTCDate() + diff);
+  dt.setUTCDate(dt.getUTCDate() + (day === 0 ? -6 : 1 - day));
   const monday = dt.toISOString().slice(0, 10);
-  const jan1 = new Date(Date.UTC(y, 0, 1));
-  const jan1Day = jan1.getUTCDay();
-  const firstMonday = new Date(jan1);
-  firstMonday.setUTCDate(jan1.getDate() + (jan1Day === 0 ? 1 : jan1Day === 1 ? 0 : 8 - jan1Day));
-  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - firstMonday.getTime()) / (7 * 86400000)) + 1;
-  return `${y}-W${week}`;
+  const year = Number(monday.slice(0, 4));
+  const jan1 = new Date(Date.UTC(year, 0, 1));
+  jan1.setUTCDate(jan1.getUTCDate() + (1 - jan1.getUTCDay()));
+  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - jan1.getTime()) / (7 * 86400000)) + 1;
+  return `${year}-W${week}`;
 }
 function taipeiHourOf(iso) {
   return new Date(new Date(iso).getTime() + 8 * 3600 * 1000).getUTCHours();
@@ -143,7 +141,7 @@ async function main() {
   check('訂單總額計算正確（錢包 0，現金欠 $90）', order1?.paymentStatus === 'UnpaidCash');
   await mustFail('placeOrder', { sessionId: sess.sessionId, selections: [{ itemId: item1.itemId, quantity: 1, optionIndexes: [] }] }, stu01, '重複下單同一場次被拒', 'DUPLICATE');
   // 必選群組未選 → 應失敗
-  const sess2 = await must('adminSaveSession', { storeId: storeA.storeId, orderDate: today, cutoffTime: '23:59' }, adminToken, '新增第二場次（同店同日，用於必選群組測試）');
+  const sess2 = await must('adminSaveSession', { storeId: storeA.storeId, orderDate: today, cutoffTime: '23:59', allowDuplicate: true }, adminToken, '新增第二場次（同店同日，用於必選群組測試）');
   await must('adminPublishWeek', { weekLabel }, adminToken, '再次公布本週');
   await mustFail('placeOrder', { sessionId: sess2.sessionId, selections: [{ itemId: item2.itemId, quantity: 1, optionIndexes: [] }] }, stu01, '必選群組未擇一被拒');
   const order2 = await must('placeOrder', { sessionId: sess2.sessionId, selections: [{ itemId: item2.itemId, quantity: 1, optionIndexes: [0] }], idempotencyKey: `idem-${TS}` }, stu01, '下單奶茶（必選無糖）＋冪等鍵');

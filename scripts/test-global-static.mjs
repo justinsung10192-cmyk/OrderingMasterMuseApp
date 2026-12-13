@@ -40,7 +40,7 @@ assert(app.includes("const DEFAULT_SESSION_CUTOFF = '10:00'"));
 assert(app.includes('openSessionModal(null, act.dataset.date'));
 assert(!app.includes("openSessionModal({ orderDate:"));
 assert(app.includes('id="rec-cutoff" type="time" class="field" value="10:00"'));
-assert(app.includes("prompt('整週截止時間（HH:mm，台北時間）', '10:00')"));
+assert(app.includes('id="week-cutoff-time" type="time" class="field" value="10:00"'), '整週截止 modal 預設 10:00');
 assert(app.includes("settlementCutoff || '15:00'"), '結帳截止預設不可被場次預設取代');
 
 // 靜態 id 不重複（模板內動態 id 除外）

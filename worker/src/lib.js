@@ -1,6 +1,5 @@
 // 共用工具：錯誤、時間（Asia/Taipei）、金錢（分）、雜湊、隨機碼
-// v1 修正：舊系統用「手動 +8 小時」算台灣時間，且 weekLabelOf 依賴伺服器本地時區
-// （Vercel 跑 UTC 時會算錯週）；這裡一律用 Intl.DateTimeFormat timeZone Asia/Taipei。
+// 台灣時間一律用 Intl.DateTimeFormat timeZone Asia/Taipei；週別基準與舊系統一致。
 
 export class AppError extends Error {
   constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
@@ -87,7 +86,10 @@ export function reqTime(v) {
   if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return null;
   return `${String(Number(m[1])).padStart(2, '0')}:${m[2]}`;
 }
-// 週一為週首的週標籤 YYYY-Www（以台北日期為準）
+// 週一為週首的週標籤 YYYY-Www（以台北日期為準）。
+// 必須與舊系統完全一致：W1 的週一是「1 月 1 日所在週的週一」（可落在前一年 12 月底），
+// 不是 1 月 1 日之後的第一個週一。2026 年若用後者，12/14 會被算成 W50，
+// 與遷移資料的 W51 差一週，排程／公布／投票全部錯位（2026-12-13 大複查根因）。
 export function mondayOf(dateStr) {
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -96,16 +98,24 @@ export function mondayOf(dateStr) {
   dt.setUTCDate(dt.getUTCDate() + diff);
   return dt.toISOString().slice(0, 10);
 }
+function firstMondayOfYear(year) {
+  const jan1 = new Date(Date.UTC(year, 0, 1));
+  jan1.setUTCDate(jan1.getUTCDate() + (1 - jan1.getUTCDay()));
+  return jan1;
+}
 export function weekLabelOf(dateStr) {
   const monday = mondayOf(dateStr);
-  const [y] = monday.split('-').map(Number);
-  const jan1 = new Date(Date.UTC(y, 0, 1));
-  const jan1Day = jan1.getUTCDay();
-  const firstMonday = new Date(jan1);
-  firstMonday.setUTCDate(jan1.getDate() + (jan1Day === 0 ? 1 : jan1Day === 1 ? 0 : 8 - jan1Day));
-  const mondayMs = Date.parse(monday + 'T00:00:00Z');
-  const week = Math.floor((mondayMs - firstMonday.getTime()) / (7 * 86400000)) + 1;
-  return `${y}-W${week}`;
+  const year = Number(monday.slice(0, 4));
+  const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - firstMondayOfYear(year).getTime()) / (7 * 86400000)) + 1;
+  return `${year}-W${week}`;
+}
+export function currentWeekLabel() { return weekLabelOf(taipeiDateString()); }
+export function shiftWeekLabel(weekLabel, weeks) {
+  const dates = weekDates(weekLabel);
+  if (!dates.length) return '';
+  const d = new Date(dates[0] + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + weeks * 7);
+  return weekLabelOf(d.toISOString().slice(0, 10));
 }
 export function nextWeekLabel() {
   const monday = mondayOf(taipeiDateString());
@@ -117,17 +127,17 @@ export function weekDates(weekLabel) {
   const m = /^(\d{4})-W(\d{1,2})$/.exec(String(weekLabel || ''));
   if (!m) return [];
   const year = Number(m[1]); const week = Number(m[2]);
-  const jan1 = new Date(Date.UTC(year, 0, 1));
-  const jan1Day = jan1.getUTCDay();
-  const firstMonday = new Date(jan1);
-  firstMonday.setUTCDate(jan1.getDate() + (jan1Day === 0 ? 1 : jan1Day === 1 ? 0 : 8 - jan1Day));
-  const out = [];
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(firstMonday.getTime() + (week - 1) * 7 * 86400000 + i * 86400000);
-    out.push(d.toISOString().slice(0, 10));
-  }
-  return out;
+  if (week < 1 || week > 53) return [];
+  const monday = firstMondayOfYear(year);
+  monday.setUTCDate(monday.getUTCDate() + (week - 1) * 7);
+  // 跨年週的週一可能在前一年；但若已落到下一年，代表該年沒有這一週（如 2026-W54 形式）。
+  if (monday.getUTCFullYear() > year) return [];
+  return Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(monday.getTime() + i * 86400000);
+    return d.toISOString().slice(0, 10);
+  });
 }
+export function isValidWeekLabel(weekLabel) { return weekDates(weekLabel).length === 7; }
 export const WEEKDAY_ZH = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
 export function weekdayName(dateStr) {
   const d = new Date(dateStr + 'T00:00:00Z');

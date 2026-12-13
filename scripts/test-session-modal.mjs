@@ -6,7 +6,7 @@ const app = fs.readFileSync(new URL('../frontend/app.js', import.meta.url), 'utf
 assert(!/data-[a-z-]+="[^"]*btn-inline/.test(app), 'data 屬性不可含 btn-inline');
 assert(app.includes("const DEFAULT_SESSION_CUTOFF = '10:00'"));
 assert(app.includes('id="rec-cutoff" type="time" class="field" value="10:00"'));
-assert(app.includes("prompt('整週截止時間（HH:mm，台北時間）', '10:00')"));
+assert(app.includes('id="week-cutoff-time" type="time" class="field" value="10:00"'), '整週截止 modal 預設 10:00');
 assert(app.includes("settlementCutoff || '15:00'"), '結帳截止設定不可被改成場次預設');
 
 const start = app.indexOf("const DEFAULT_SESSION_CUTOFF");

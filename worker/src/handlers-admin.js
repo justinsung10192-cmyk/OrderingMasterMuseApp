@@ -8,11 +8,12 @@
 // - adminDeleteUser：舊版直接刪帳號；新版改軟刪除（is_deleted 欄位在 users 表以 is_disabled + 保留歷史
 //   訂單呈現——users 表無 is_deleted 欄位，故以 is_disabled=1 + student_name 標記呈現，訂單保留）。
 // - 全部管理員寫入操作寫 audit_log（舊系統只有行事曆 log）。
-import { appError, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, weekDates, cutoffMsForDate, taipeiLocalToMs, weekdayName, reqStr, reqInt, reqId, reqMoney, reqBool, reqTime, normalizeOptions, isValidDateStr } from './lib.js';
+import { appError, uuid, nowMs, taipeiDateString, weekLabelOf, currentWeekLabel, nextWeekLabel, weekDates, isValidWeekLabel, cutoffMsForDate, taipeiLocalToMs, weekdayName, reqStr, reqInt, reqId, reqMoney, reqBool, reqTime, normalizeOptions, isValidDateStr } from './lib.js';
 import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, outstandingCents, stmt } from './db.js';
 import { bumpAuthVersion, defaultPasswordCredentials, createPassword } from './auth.js';
 import { refundOrder, withConflictRetry } from './money.js';
 import { coreActions } from './handlers-core.js';
+import { sendPushToClass, pushConfigured } from './push.js';
 
 function money(c) { return Math.round(Number(c || 0)) / 100; }
 
@@ -121,64 +122,203 @@ async function loadDaySummary(db, classId, date) {
   };
 }
 
+
+// ---- 場次設定共用邏輯（2026-12-13 大複查）----
+// 週作用一律以「日期範圍」為準，不只看 sessions.week_label：新系統上線初期
+// 週別算法差一週，已有場次被寫入錯誤標籤；只查標籤會漏掉同週場次。
+// 寫入時再把 week_label 正規化回正確值，不需批量改真實資料。
+function requireWeek(value, fallbackLabel) {
+  const raw = reqStr(value || fallbackLabel, 12);
+  const dates = weekDates(raw);
+  if (!isValidWeekLabel(raw) || dates.length !== 7) throw appError('INVALID_INPUT', '週別不正確，請重新整理排程後再試。');
+  return { requestedWeekLabel: raw, weekLabel: weekLabelOf(dates[0]), dates, startDate: dates[0], endDate: dates[6] };
+}
+async function menuCountFor(db, classId, storeId, orderDate) {
+  const r = await qOne(db, `SELECT COUNT(*) AS c FROM menu_items
+    WHERE class_id = ? AND store_id = ? AND is_deleted = 0 AND is_active = 1
+      AND (menu_date = '1970-01-01' OR menu_date = ?)`, [classId, storeId, orderDate]);
+  return Number(r?.c || 0);
+}
+async function sessionOrderStats(db, sessionId) {
+  const r = await qOne(db, `SELECT COUNT(*) AS c, COALESCE(SUM(total_cents),0) AS total_cents
+    FROM orders WHERE session_id = ? AND is_deleted = 0`, [sessionId]);
+  return { orderCount: Number(r?.c || 0), orderTotalCents: Number(r?.total_cents || 0) };
+}
+async function sessionWarnings(db, classId, store, orderDate, cutoffMs) {
+  const [menuCount, holiday] = await Promise.all([
+    menuCountFor(db, classId, store.id, orderDate),
+    qOne(db, 'SELECT id FROM holidays WHERE class_id = ? AND holiday_date = ?', [classId, orderDate]),
+  ]);
+  const warnings = [];
+  if (!store.is_active) warnings.push({ code: 'STORE_INACTIVE', message: `「${store.name}」目前停用，學生可能無法正常訂餐。` });
+  if (!menuCount) warnings.push({ code: 'MENU_EMPTY', message: `「${store.name}」在 ${orderDate} 沒有可用品項，學生點入會看到空菜單。請先設定一般菜單或該日每日菜單。` });
+  if (holiday) warnings.push({ code: 'HOLIDAY', message: `${orderDate} 已標記放假；既有／新增場次不會自動關閉。` });
+  if (cutoffMs <= nowMs()) warnings.push({ code: 'CUTOFF_PASSED', message: '截止時間已過，學生將無法下單或改單。' });
+  return { menuCount, isHoliday: Boolean(holiday), warnings };
+}
+function sessionStatus(row, { menuCount = null, isHoliday = false } = {}) {
+  const cutoffPassed = Number(row.cutoff_at) <= nowMs();
+  let status = 'draft', statusLabel = '草稿';
+  if (row.closed_at) { status = 'closed'; statusLabel = '已關閉'; }
+  else if (row.is_open && cutoffPassed) { status = 'cutoff'; statusLabel = '已截止'; }
+  else if (row.is_open) { status = 'open'; statusLabel = '開放中'; }
+  return { status, statusLabel, cutoffPassed, isHoliday, menuCount, hasMenu: menuCount === null ? null : menuCount > 0 };
+}
+async function refundAndDeleteSessions(ctx, sessions, note) {
+  let deletedSessions = 0, refundedOrders = 0, refundedTotalCents = 0;
+  for (const sess of sessions) await qRun(ctx.db, 'UPDATE sessions SET is_open = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [nowMs(), sess.id]);
+  for (const sess of sessions) {
+    for (let round = 0; round < 3; round++) {
+      const orders = await qAll(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND is_deleted = 0', [sess.id]);
+      if (!orders.length) break;
+      for (const o of orders) {
+        const r = await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: o.user_id, orderId: o.id, note }));
+        refundedOrders++; refundedTotalCents += r.refundedCents;
+      }
+    }
+    const res = await qRun(ctx.db, 'UPDATE sessions SET is_deleted = 1, is_open = 0, treat_used_cents = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [nowMs(), sess.id]);
+    deletedSessions += res.meta?.changes || 0;
+  }
+  return { deletedSessions, refundedOrders, refundedTotalCents, refundedTotal: money(refundedTotalCents) };
+}
+async function expandRecurringStore(db, classId, store, cutoffTime) {
+  const today = taipeiDateString();
+  const holidays = await qAll(db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ?', [classId, today]);
+  const holidaySet = new Set(holidays.map((h) => h.holiday_date));
+  let created = 0, existing = 0, skippedHoliday = 0, skippedCutoff = 0, emptyMenu = 0;
+  const createdDates = [];
+  for (let i = 0; i < 14; i++) {
+    const d = new Date(today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i);
+    const dateStr = d.toISOString().slice(0, 10);
+    if (holidaySet.has(dateStr)) { skippedHoliday++; continue; }
+    const cutoffMs = taipeiLocalToMs(dateStr, cutoffTime);
+    if (cutoffMs <= nowMs()) { skippedCutoff++; continue; }
+    const ins = await qRun(db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0)`,
+      [uuid(), classId, store.id, dateStr, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(dateStr), nowMs(), nowMs(), classId, store.id, dateStr]);
+    if (ins.meta?.changes) { created++; createdDates.push(dateStr); if (!(await menuCountFor(db, classId, store.id, dateStr))) emptyMenu++; }
+    else existing++;
+  }
+  return { created, existing, skippedHoliday, skippedCutoff, emptyMenu, createdDates };
+}
+async function findOrCreateStoreByName(db, classId, name) {
+  const clean = reqStr(name, 60);
+  if (!clean) throw appError('INVALID_INPUT', '店家名稱不可空白。');
+  const dup = await qOne(db, 'SELECT * FROM stores WHERE class_id = ? AND name = ?', [classId, clean]);
+  if (dup) {
+    if (dup.is_deleted || !dup.is_active) await qRun(db, 'UPDATE stores SET is_deleted = 0, is_active = 1, updated_at = ? WHERE id = ?', [nowMs(), dup.id]);
+    return { ...dup, is_deleted: 0, is_active: 1, created: false };
+  }
+  const id = uuid();
+  await qRun(db, 'INSERT INTO stores (id, class_id, name, sort_order, is_active, is_deleted, created_at, updated_at) VALUES (?, ?, ?, 0, 1, 0, ?, ?)', [id, classId, clean, nowMs(), nowMs()]);
+  return { id, class_id: classId, name: clean, is_active: 1, is_deleted: 0, created: true };
+}
+async function upsertDailyItem(db, classId, storeId, menuDate, item, namePrefix = '') {
+  const name = reqStr(`${namePrefix}${item?.name || ''}`, 80);
+  if (!name) return { saved: 0, created: 0 };
+  const priceCents = reqMoney(item.price, { allowZero: true, name: '品項價格' });
+  const options = normalizeOptions(item.options);
+  const dish = reqStr(item.dish || '', 80);
+  const existing = await qOne(db, 'SELECT * FROM menu_items WHERE class_id = ? AND store_id = ? AND name = ? AND menu_date = ? ORDER BY is_deleted ASC, created_at ASC LIMIT 1', [classId, storeId, name, menuDate]);
+  if (existing) {
+    await qRun(db, 'UPDATE menu_items SET dish = ?, price_cents = ?, options_json = ?, is_vegetarian = ?, is_active = 1, is_deleted = 0, updated_at = ? WHERE id = ?', [dish, priceCents, JSON.stringify(options), item.vegetarian === true ? 1 : 0, nowMs(), existing.id]);
+    return { saved: 1, created: 0 };
+  }
+  await qRun(db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)',
+    [uuid(), classId, storeId, name, dish, priceCents, JSON.stringify(options), menuDate, item.vegetarian === true ? 1 : 0, reqInt(item.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]);
+  return { saved: 1, created: 1 };
+}
+async function ensureDraftSession(db, classId, storeId, orderDate, cutoffTime = '10:00') {
+  const existing = await qOne(db, 'SELECT * FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? ORDER BY is_deleted ASC, created_at ASC LIMIT 1', [classId, storeId, orderDate]);
+  if (existing) return { created: 0, sessionId: existing.id, respectedDeleted: Boolean(existing.is_deleted) };
+  const cutoffMs = taipeiLocalToMs(orderDate, reqTime(cutoffTime) || '10:00');
+  const id = uuid();
+  await qRun(db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?)`,
+    [id, classId, storeId, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(orderDate), nowMs(), nowMs()]);
+  return { created: 1, sessionId: id, respectedDeleted: false };
+}
+
 export const adminActions = {
   // ---- 場次排程 ----
   async adminSaveSession(data, ctx) {
     const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
-    if (!store) throw appError('NOT_FOUND', '店家不存在。');
+    if (!store) throw appError('NOT_FOUND', '店家不存在或已刪除。');
     const orderDate = reqStr(data.orderDate, 10);
     if (!isValidDateStr(orderDate)) throw appError('INVALID_INPUT', '請選擇訂餐日期。');
-    if (orderDate < taipeiDateString()) throw appError('INVALID_INPUT', '訂餐日期不可為過去日期。');
+    const existing = data.sessionId
+      ? await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId])
+      : null;
+    if (data.sessionId && !existing) throw appError('NOT_FOUND', '場次不存在或已刪除。');
+    if (!existing && orderDate < taipeiDateString()) throw appError('INVALID_INPUT', '新增場次的訂餐日期不可為過去日期。');
     const cutoffMs = cutoffMsForDate(orderDate, data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
     if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止時間（HH:mm）。');
     if (taipeiDateString(cutoffMs) !== orderDate) throw appError('INVALID_INPUT', '截止時間須在訂餐日當天。');
     const isTreat = reqBool(data.isTreat, false, '請客設定');
-    let treatCapCents = 0;
-    if (isTreat) treatCapCents = reqMoney(data.treatCap, { name: '請客金額上限' });
+    const treatCapCents = isTreat ? reqMoney(data.treatCap, { name: '請客金額上限' }) : 0;
     const weekLabel = weekLabelOf(orderDate);
-    if (data.sessionId) {
-      const existing = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
-      if (!existing) throw appError('NOT_FOUND', '場次不存在。');
-      await qRun(ctx.db, 'UPDATE sessions SET store_id = ?, order_date = ?, cutoff_at = ?, cutoff_iso = ?, week_label = ?, is_treat = ?, treat_cap_cents = ?, updated_at = ? WHERE id = ?', [store.id, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabel, isTreat ? 1 : 0, treatCapCents, nowMs(), existing.id]);
-      await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveSession', 'session', existing.id, { orderDate });
-      return { ok: true, sessionId: existing.id, orderDate, weekLabel, autoOpen: Boolean(existing.is_open), isOpen: Boolean(existing.is_open), cutoffPassed: cutoffMs <= nowMs() };
+    const duplicate = await qOne(ctx.db, `SELECT id FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0 ${existing ? 'AND id <> ?' : ''} LIMIT 1`,
+      existing ? [ctx.classId, store.id, orderDate, existing.id] : [ctx.classId, store.id, orderDate]);
+    if (duplicate && !reqBool(data.allowDuplicate, false, '重複場次確認')) {
+      throw appError('DUPLICATE_SESSION', `「${store.name}」在 ${orderDate} 已有場次。若確定要再新增一個同店同日場次，請再次確認。`, 409);
     }
-    const weekOpen = await qOne(ctx.db, 'SELECT COUNT(*) AS c FROM sessions WHERE class_id = ? AND week_label = ? AND is_open = 1 AND is_deleted = 0', [ctx.classId, weekLabel]);
+    const stats = existing ? await sessionOrderStats(ctx.db, existing.id) : { orderCount: 0, orderTotalCents: 0 };
+    const riskyChange = existing && (existing.store_id !== store.id || existing.order_date !== orderDate || Boolean(existing.is_treat) !== isTreat || Number(existing.treat_cap_cents || 0) !== treatCapCents);
+    if (existing && stats.orderCount && riskyChange && !reqBool(data.confirmExistingOrders, false, '既有訂單確認')) {
+      throw appError('CONFIRM_REQUIRED', `此場次已有 ${stats.orderCount} 筆訂單。改店家、日期或請客設定不會自動改寫既有訂單品項與折抵，確定要儲存嗎？`, 409);
+    }
+    const warn = await sessionWarnings(ctx.db, ctx.classId, store, orderDate, cutoffMs);
+    if (existing) {
+      await qRun(ctx.db, `UPDATE sessions SET store_id = ?, order_date = ?, cutoff_at = ?, cutoff_iso = ?, week_label = ?, is_treat = ?, treat_cap_cents = ?,
+        cutoff_reminder_sent = CASE WHEN cutoff_at <> ? THEN 0 ELSE cutoff_reminder_sent END, updated_at = ? WHERE id = ? AND is_deleted = 0`,
+        [store.id, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabel, isTreat ? 1 : 0, treatCapCents, cutoffMs, nowMs(), existing.id]);
+      await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveSession', 'session', existing.id, { orderDate, storeId: store.id, orderCount: stats.orderCount, warnings: warn.warnings.map((w) => w.code) });
+      return { ok: true, sessionId: existing.id, orderDate, weekLabel, autoOpen: Boolean(existing.is_open), isOpen: Boolean(existing.is_open), isClosed: Boolean(existing.closed_at), cutoffPassed: cutoffMs <= nowMs(), menuCount: warn.menuCount, isHoliday: warn.isHoliday, warnings: warn.warnings, orderCount: stats.orderCount };
+    }
+    const dates = weekDates(weekLabel);
+    const weekOpen = await qOne(ctx.db, `SELECT COUNT(*) AS c FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ?
+      AND is_open = 1 AND closed_at IS NULL AND is_deleted = 0`, [ctx.classId, dates[0], dates[6]]);
     const autoOpen = Number(weekOpen?.c || 0) > 0;
     const id = uuid();
-    await qRun(ctx.db, 'INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?)',
-      [id, ctx.classId, store.id, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabel, autoOpen ? 1 : 0, isTreat ? 1 : 0, treatCapCents, autoOpen ? 1 : 0, nowMs(), nowMs()]);
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveSession', 'session', id, { orderDate, autoOpen });
-    return { ok: true, sessionId: id, orderDate, weekLabel, autoOpen, isOpen: autoOpen, cutoffPassed: cutoffMs <= nowMs() };
+    await qRun(ctx.db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, closed_at, is_deleted, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, 0, ?, ?)`,
+      [id, ctx.classId, store.id, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabel, autoOpen ? 1 : 0, isTreat ? 1 : 0, treatCapCents, nowMs(), nowMs()]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveSession', 'session', id, { orderDate, storeId: store.id, autoOpen, warnings: warn.warnings.map((w) => w.code) });
+    return { ok: true, sessionId: id, orderDate, weekLabel, autoOpen, isOpen: autoOpen, isClosed: false, cutoffPassed: cutoffMs <= nowMs(), menuCount: warn.menuCount, isHoliday: warn.isHoliday, warnings: warn.warnings, orderCount: 0 };
   },
   async adminSetWeekCutoff(data, ctx) {
-    const weekLabel = reqStr(data.weekLabel, 12);
-    if (!/^\d{4}-W\d{1,2}$/.test(weekLabel)) throw appError('INVALID_INPUT', '週別格式不正確。');
-    // 修正舊系統 bug（後端審計 C6）：舊版把「同一個絕對時間戳」套到整週場次，
-    // 週一 10:00 的截止會讓週日場次在週一就截止。新版改為「每天同一時分」分別計算。
+    const week = requireWeek(data.weekLabel, currentWeekLabel());
     const hhmm = reqTime(data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
     if (!hhmm) throw appError('INVALID_INPUT', '請輸入截止時間（HH:mm）。');
-    const sessions = await qAll(ctx.db, 'SELECT id, order_date FROM sessions WHERE class_id = ? AND week_label = ? AND is_deleted = 0', [ctx.classId, weekLabel]);
-    let updated = 0;
+    const today = taipeiDateString();
+    const sessions = await qAll(ctx.db, `SELECT * FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0
+      ORDER BY order_date ASC, cutoff_at ASC`, [ctx.classId, week.startDate, week.endDate]);
+    let updated = 0, skippedPast = 0, skippedClosed = 0, cutoffPassed = 0;
     for (const sess of sessions) {
+      if (sess.order_date < today) { skippedPast++; continue; }
+      if (sess.closed_at) { skippedClosed++; continue; }
       const ms = taipeiLocalToMs(sess.order_date, hhmm);
-      const res = await qRun(ctx.db, 'UPDATE sessions SET cutoff_at = ?, cutoff_iso = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ?', [ms, new Date(ms).toISOString(), nowMs(), sess.id]);
+      if (ms <= nowMs()) cutoffPassed++;
+      const res = await qRun(ctx.db, 'UPDATE sessions SET cutoff_at = ?, cutoff_iso = ?, week_label = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [ms, new Date(ms).toISOString(), week.weekLabel, nowMs(), sess.id]);
       updated += res.meta?.changes || 0;
     }
-    return { ok: true, updated };
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetWeekCutoff', 'week', week.weekLabel, { cutoffTime: hhmm, updated, skippedPast, skippedClosed, cutoffPassed });
+    return { ok: true, weekLabel: week.weekLabel, dates: week.dates, cutoffTime: hhmm, updated, skippedPast, skippedClosed, cutoffPassed, total: sessions.length };
   },
   async adminUpdateSessionCutoff(data, ctx) {
-    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ?', [reqId(data.sessionId), ctx.classId]);
-    if (!session) throw appError('NOT_FOUND', '場次不存在。');
+    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
+    if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
     const cutoffMs = cutoffMsForDate(session.order_date, data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
-    if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止時間（HH:mm）。');
-    if (cutoffMs <= nowMs()) throw appError('INVALID_INPUT', '截止時間不可設為過去。');
-    await qRun(ctx.db, 'UPDATE sessions SET cutoff_at = ?, cutoff_iso = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ?', [cutoffMs, new Date(cutoffMs).toISOString(), nowMs(), session.id]);
-    return { ok: true };
+    if (!cutoffMs || taipeiDateString(cutoffMs) !== session.order_date) throw appError('INVALID_INPUT', '請選擇訂餐日當天的截止時間（HH:mm）。');
+    if (cutoffMs <= nowMs() && !reqBool(data.confirmPastCutoff, false, '截止已過確認')) throw appError('CONFIRM_REQUIRED', '截止時間已過，學生將無法下單或改單。確定要設定嗎？', 409);
+    await qRun(ctx.db, 'UPDATE sessions SET cutoff_at = ?, cutoff_iso = ?, week_label = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(session.order_date), nowMs(), session.id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminUpdateSessionCutoff', 'session', session.id, { orderDate: session.order_date, cutoffMs });
+    return { ok: true, cutoffPassed: cutoffMs <= nowMs() };
   },
   async adminUpdateSessionDate(data, ctx) {
-    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ?', [reqId(data.sessionId), ctx.classId]);
-    if (!session) throw appError('NOT_FOUND', '場次不存在。');
+    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
+    if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
     const newDate = reqStr(data.orderDate, 10);
     if (!isValidDateStr(newDate)) throw appError('INVALID_INPUT', '請選擇訂餐日期。');
     const prev = new Date(Number(session.cutoff_at));
@@ -186,117 +326,207 @@ export const adminActions = {
     const mm = String(prev.getUTCMinutes()).padStart(2, '0');
     const newCutoff = taipeiLocalToMs(newDate, `${hh}:${mm}`);
     if (newCutoff <= nowMs()) throw appError('INVALID_INPUT', '搬移後的截止時間已過，請選未來的日期。');
-    await qRun(ctx.db, 'UPDATE sessions SET order_date = ?, week_label = ?, cutoff_at = ?, cutoff_iso = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ?', [newDate, weekLabelOf(newDate), newCutoff, new Date(newCutoff).toISOString(), nowMs(), session.id]);
-    return { ok: true, orderDate: newDate };
+    const duplicate = await qOne(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0 AND id <> ? LIMIT 1', [ctx.classId, session.store_id, newDate, session.id]);
+    if (duplicate && !reqBool(data.allowDuplicate, false, '重複場次確認')) throw appError('DUPLICATE_SESSION', `該店家在 ${newDate} 已有場次。若確定仍要搬移，請再次確認。`, 409);
+    const stats = await sessionOrderStats(ctx.db, session.id);
+    if (stats.orderCount && newDate !== session.order_date && !reqBool(data.confirmExistingOrders, false, '既有訂單確認')) {
+      throw appError('CONFIRM_REQUIRED', `此場次已有 ${stats.orderCount} 筆訂單，搬移日期會改變訂單所屬日期與取餐日。確定要搬移嗎？`, 409);
+    }
+    const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ?', [session.store_id, ctx.classId]);
+    const warn = store ? await sessionWarnings(ctx.db, ctx.classId, store, newDate, newCutoff) : { menuCount: 0, isHoliday: false, warnings: [] };
+    await qRun(ctx.db, 'UPDATE sessions SET order_date = ?, week_label = ?, cutoff_at = ?, cutoff_iso = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [newDate, weekLabelOf(newDate), newCutoff, new Date(newCutoff).toISOString(), nowMs(), session.id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminUpdateSessionDate', 'session', session.id, { from: session.order_date, to: newDate, orderCount: stats.orderCount, warnings: warn.warnings.map((w) => w.code) });
+    return { ok: true, orderDate: newDate, weekLabel: weekLabelOf(newDate), menuCount: warn.menuCount, isHoliday: warn.isHoliday, warnings: warn.warnings, orderCount: stats.orderCount };
   },
   async adminCloseSession(data, ctx) {
-    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ?', [reqId(data.sessionId), ctx.classId]);
-    if (!session) throw appError('NOT_FOUND', '場次不存在。');
-    await qRun(ctx.db, 'UPDATE sessions SET is_open = 0, closed_at = ?, updated_at = ? WHERE id = ?', [nowMs(), nowMs(), session.id]);
-    return { ok: true };
+    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
+    if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
+    if (session.closed_at && !session.is_open) return { ok: true, alreadyClosed: true };
+    await qRun(ctx.db, 'UPDATE sessions SET is_open = 0, closed_at = ?, updated_at = ? WHERE id = ? AND is_deleted = 0', [nowMs(), nowMs(), session.id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminCloseSession', 'session', session.id, { orderDate: session.order_date });
+    return { ok: true, alreadyClosed: false };
+  },
+  async adminReopenSession(data, ctx) {
+    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
+    if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
+    if (session.is_open && !session.closed_at) return { ok: true, alreadyOpen: true };
+    if (Number(session.cutoff_at) <= nowMs() && !reqBool(data.confirmPastCutoff, false, '截止已過確認')) {
+      throw appError('CONFIRM_REQUIRED', '此場次截止時間已過，重新開放後學生仍無法下單。確定要重新開放嗎？', 409);
+    }
+    await qRun(ctx.db, 'UPDATE sessions SET is_open = 1, closed_at = NULL, week_label = ?, start_notice_sent = 0, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [weekLabelOf(session.order_date), nowMs(), session.id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminReopenSession', 'session', session.id, { orderDate: session.order_date });
+    return { ok: true, alreadyOpen: false, cutoffPassed: Number(session.cutoff_at) <= nowMs() };
   },
   async adminDeleteSession(data, ctx) {
-    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ?', [reqId(data.sessionId), ctx.classId]);
-    if (!session) throw appError('NOT_FOUND', '場次不存在。');
-    // 先關閉場次擋新單，再退款；退款後重查，處理關閉前已在途的下單
-    await qRun(ctx.db, 'UPDATE sessions SET is_open = 0, updated_at = ? WHERE id = ?', [nowMs(), session.id]);
-    let refundedCount = 0, refundedTotalCents = 0;
-    for (let round = 0; round < 3; round++) {
-      const orders = await qAll(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND is_deleted = 0', [session.id]);
-      if (!orders.length) break;
-      for (const o of orders) {
-        const r = await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: o.user_id, orderId: o.id, note: '場次取消退款' }));
-        refundedCount++; refundedTotalCents += r.refundedCents;
-      }
-    }
-    await qRun(ctx.db, 'UPDATE sessions SET is_deleted = 1, is_open = 0, treat_used_cents = 0, updated_at = ? WHERE id = ?', [nowMs(), session.id]);
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminDeleteSession', 'session', session.id, { refundedCount, refundedTotalCents });
-    return { ok: true, refundedCount, refundedTotal: money(refundedTotalCents) };
+    const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
+    if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
+    const r = await refundAndDeleteSessions(ctx, [session], '場次取消退款');
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminDeleteSession', 'session', session.id, { orderDate: session.order_date, refundedCount: r.refundedOrders, refundedTotalCents: r.refundedTotalCents });
+    return { ok: true, refundedCount: r.refundedOrders, refundedTotal: r.refundedTotal };
   },
   async adminPublishWeek(data, ctx) {
-    const weekLabel = reqStr(data.weekLabel, 12);
-    if (!/^\d{4}-W\d{1,2}$/.test(weekLabel)) throw appError('INVALID_INPUT', '週別格式不正確。');
-    const drafts = await qAll(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND week_label = ? AND is_deleted = 0 AND is_open = 0', [ctx.classId, weekLabel]);
-    if (drafts.length) await qRun(ctx.db, 'UPDATE sessions SET is_open = 1, start_notice_sent = 1, cutoff_reminder_sent = 0, updated_at = ? WHERE class_id = ? AND week_label = ? AND is_deleted = 0 AND is_open = 0', [nowMs(), ctx.classId, weekLabel]);
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminPublishWeek', 'week', weekLabel, { published: drafts.length });
-    return { ok: true, published: drafts.length };
+    const week = requireWeek(data.weekLabel, nextWeekLabel());
+    const today = taipeiDateString();
+    const sessions = await qAll(ctx.db, `SELECT s.*, st.name AS store_name FROM sessions s JOIN stores st ON st.id = s.store_id
+      WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND s.is_deleted = 0
+      ORDER BY s.order_date ASC, s.cutoff_at ASC`, [ctx.classId, week.startDate, week.endDate]);
+    const drafts = sessions.filter((x) => !x.is_open && !x.closed_at && x.order_date >= today);
+    const skippedPast = sessions.filter((x) => !x.is_open && !x.closed_at && x.order_date < today).length;
+    const skippedClosed = sessions.filter((x) => x.closed_at).length;
+    let emptyMenuCount = 0;
+    for (const sess of drafts) if (!(await menuCountFor(ctx.db, ctx.classId, sess.store_id, sess.order_date))) emptyMenuCount++;
+    if (emptyMenuCount && !reqBool(data.confirmEmptyMenu, false, '空菜單確認')) {
+      throw appError('CONFIRM_REQUIRED', `這一週有 ${emptyMenuCount} 個草稿場次沒有可用品項，公布後學生點入會看到空菜單。確定仍要公布嗎？`, 409);
+    }
+    if (drafts.length) {
+      for (const sess of drafts) {
+        await qRun(ctx.db, 'UPDATE sessions SET is_open = 1, closed_at = NULL, week_label = ?, start_notice_sent = 0, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ? AND is_deleted = 0 AND is_open = 0 AND closed_at IS NULL', [week.weekLabel, nowMs(), sess.id]);
+      }
+    }
+    let pushSent = 0, pushAttempted = 0;
+    if (drafts.length && pushConfigured(ctx.env)) {
+      try {
+        const range = `${week.startDate.slice(5).replace('-', '/')}–${week.endDate.slice(5).replace('-', '/')}`;
+        const r = await sendPushToClass(ctx.db, ctx.env, ctx.classId, { title: '訂餐開始囉！', body: `${range} 已公布 ${drafts.length} 個訂餐場次。`, url: '/' });
+        pushSent = r.sent; pushAttempted = r.attempted;
+        for (const sess of drafts) await qRun(ctx.db, 'UPDATE sessions SET start_notice_sent = 1 WHERE id = ?', [sess.id]);
+      } catch (e) { console.error('publish push error', e); }
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminPublishWeek', 'week', week.weekLabel, { published: drafts.length, skippedPast, skippedClosed, emptyMenuCount, pushSent });
+    return { ok: true, weekLabel: week.weekLabel, dates: week.dates, published: drafts.length, skippedPast, skippedClosed, emptyMenuCount, pushSent, pushAttempted, total: sessions.length };
   },
   async adminSetHoliday(data, ctx) {
     const date = reqStr(data.date, 10);
     if (!isValidDateStr(date)) throw appError('INVALID_INPUT', '日期格式不正確。');
     const note = reqStr(data.note, 60);
     await qRun(ctx.db, `INSERT INTO holidays (id, class_id, holiday_date, note, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(class_id, holiday_date) DO UPDATE SET note = excluded.note`, [uuid(), ctx.classId, date, note, nowMs()]);
-    return { ok: true };
+    const stats = await qOne(ctx.db, `SELECT COUNT(*) AS total, COALESCE(SUM(is_open),0) AS open_count FROM sessions WHERE class_id = ? AND order_date = ? AND is_deleted = 0`, [ctx.classId, date]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetHoliday', 'holiday', date, { sessionCount: Number(stats?.total || 0), openCount: Number(stats?.open_count || 0) });
+    return { ok: true, date, sessionCount: Number(stats?.total || 0), openCount: Number(stats?.open_count || 0) };
   },
   async adminRemoveHoliday(data, ctx) {
     const date = reqStr(data.date, 10);
     if (!isValidDateStr(date)) throw appError('INVALID_INPUT', '日期格式不正確。');
-    await qRun(ctx.db, 'DELETE FROM holidays WHERE class_id = ? AND holiday_date = ?', [ctx.classId, date]);
-    return { ok: true };
+    const res = await qRun(ctx.db, 'DELETE FROM holidays WHERE class_id = ? AND holiday_date = ?', [ctx.classId, date]);
+    let materialized = 0;
+    if (res.meta?.changes) {
+      const recurring = await qAll(ctx.db, `SELECT r.*, st.name AS store_name, st.is_active AS store_is_active FROM recurring_menu r
+        JOIN stores st ON st.id = r.store_id AND st.class_id = r.class_id
+        WHERE r.class_id = ? AND r.is_active = 1 AND st.is_deleted = 0 AND st.is_active = 1`, [ctx.classId]);
+      for (const rec of recurring) {
+        const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ?', [rec.store_id, ctx.classId]);
+        if (store) materialized += (await expandRecurringStore(ctx.db, ctx.classId, store, rec.cutoff_time)).created;
+      }
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminRemoveHoliday', 'holiday', date, { removed: res.meta?.changes || 0, materialized });
+    return { ok: true, date, removed: res.meta?.changes || 0, materialized };
   },
   async adminGetWeekSchedule(data, ctx) {
-    const weekLabel = reqStr(data.weekLabel || nextWeekLabel(), 12);
-    const [sessions, stores, holidays, recurring] = await Promise.all([
-      qAll(ctx.db, 'SELECT * FROM sessions WHERE class_id = ? AND week_label = ? AND is_deleted = 0 ORDER BY order_date ASC, cutoff_at ASC', [ctx.classId, weekLabel]),
-      qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ? ORDER BY sort_order ASC', [ctx.classId]),
-      qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ?', [ctx.classId]),
+    const week = requireWeek(data.weekLabel, nextWeekLabel());
+    const today = taipeiDateString();
+    const [sessions, stores, holidays, recurring, menuCounts, orderCounts] = await Promise.all([
+      qAll(ctx.db, `SELECT * FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date <= ? AND is_deleted = 0
+        ORDER BY order_date ASC, cutoff_at ASC, created_at ASC`, [ctx.classId, week.startDate, week.endDate]),
+      qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ? ORDER BY sort_order ASC, name ASC', [ctx.classId]),
+      qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date <= ?', [ctx.classId, week.startDate, week.endDate]),
       qAll(ctx.db, 'SELECT * FROM recurring_menu WHERE class_id = ? AND is_active = 1', [ctx.classId]),
+      qAll(ctx.db, `SELECT store_id, menu_date, COUNT(*) AS c FROM menu_items
+        WHERE class_id = ? AND is_deleted = 0 AND is_active = 1 AND (menu_date = '1970-01-01' OR (menu_date >= ? AND menu_date <= ?))
+        GROUP BY store_id, menu_date`, [ctx.classId, week.startDate, week.endDate]),
+      qAll(ctx.db, `SELECT o.session_id, COUNT(*) AS c, COALESCE(SUM(o.total_cents),0) AS total_cents
+        FROM orders o JOIN sessions s ON s.id = o.session_id
+        WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date <= ? AND s.is_deleted = 0 AND o.is_deleted = 0
+        GROUP BY o.session_id`, [ctx.classId, week.startDate, week.endDate]),
     ]);
     const storeById = new Map(stores.map((s) => [s.id, s]));
+    const holidaySet = new Set(holidays.map((h) => h.holiday_date));
+    const generalCount = new Map(), dailyCount = new Map();
+    for (const r of menuCounts) {
+      if (r.menu_date === '1970-01-01') generalCount.set(r.store_id, Number(r.c || 0));
+      else dailyCount.set(`${r.store_id}:${r.menu_date}`, Number(r.c || 0));
+    }
+    const menuCountOf = (storeId, date) => (generalCount.get(storeId) || 0) + (dailyCount.get(`${storeId}:${date}`) || 0);
+    const orderBySession = new Map(orderCounts.map((r) => [r.session_id, { orderCount: Number(r.c || 0), orderTotal: money(r.total_cents) }]));
+    const sessionRows = sessions.map((sess) => {
+      const store = storeById.get(sess.store_id);
+      const menuCount = menuCountOf(sess.store_id, sess.order_date);
+      const st = sessionStatus(sess, { menuCount, isHoliday: holidaySet.has(sess.order_date) });
+      const ord = orderBySession.get(sess.id) || { orderCount: 0, orderTotal: 0 };
+      return {
+        sessionId: sess.id, storeId: sess.store_id, storeName: store?.name || '未命名店家',
+        storeIsActive: Boolean(store?.is_active), storeIsDeleted: Boolean(store?.is_deleted),
+        orderDate: sess.order_date, weekday: weekdayName(sess.order_date),
+        monthDay: `${Number(sess.order_date.slice(5, 7))}/${Number(sess.order_date.slice(8, 10))}`,
+        cutoffTime: sess.cutoff_iso, weekLabel: weekLabelOf(sess.order_date), storedWeekLabel: sess.week_label,
+        isOpen: Boolean(sess.is_open), isClosed: Boolean(sess.closed_at), closedAt: sess.closed_at || null,
+        isTreat: Boolean(sess.is_treat), treatCap: money(sess.treat_cap_cents), treatUsed: money(sess.treat_used_cents),
+        ...st, ...ord,
+      };
+    });
+    const summary = {
+      total: sessionRows.length,
+      open: sessionRows.filter((x) => x.status === 'open').length,
+      draft: sessionRows.filter((x) => x.status === 'draft').length,
+      cutoff: sessionRows.filter((x) => x.status === 'cutoff').length,
+      closed: sessionRows.filter((x) => x.status === 'closed').length,
+      emptyMenu: sessionRows.filter((x) => !x.hasMenu).length,
+      holidaySessions: sessionRows.filter((x) => x.isHoliday).length,
+      orders: sessionRows.reduce((n, x) => n + x.orderCount, 0),
+    };
+    const currentLabel = currentWeekLabel(), nextLabel = nextWeekLabel();
+    const friendlyPrefix = week.weekLabel === currentLabel ? '本週' : week.weekLabel === nextLabel ? '下週' : '';
     return {
-      weekLabel,
-      stores: stores.filter((s) => !s.is_deleted).map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active), isDeleted: false })),
-      holidayDates: holidays.map((h) => h.holiday_date),
-      recurring: recurring.filter((r) => !storeById.get(r.store_id)?.is_deleted).map((r) => ({ storeId: r.store_id, storeName: storeById.get(r.store_id)?.name || '未命名店家', cutoffTime: r.cutoff_time })),
-      sessions: sessions.map((s) => ({ sessionId: s.id, storeId: s.store_id, storeName: storeById.get(s.store_id)?.name || '未命名店家', orderDate: s.order_date, weekday: weekdayName(s.order_date), monthDay: `${Number(s.order_date.slice(5, 7))}/${Number(s.order_date.slice(8, 10))}`, cutoffTime: s.cutoff_iso, isOpen: Boolean(s.is_open), isTreat: Boolean(s.is_treat), treatCap: money(s.treat_cap_cents), treatUsed: money(s.treat_used_cents) })),
+      weekLabel: week.weekLabel, requestedWeekLabel: week.requestedWeekLabel,
+      currentWeekLabel: currentLabel, nextWeekLabel: nextLabel, today,
+      dates: week.dates, startDate: week.startDate, endDate: week.endDate,
+      dateRangeLabel: `${week.startDate.slice(5).replace('-', '/')}–${week.endDate.slice(5).replace('-', '/')}`,
+      friendlyLabel: `${friendlyPrefix ? friendlyPrefix + ' ' : ''}${week.startDate.slice(5).replace('-', '/')}–${week.endDate.slice(5).replace('-', '/')}`,
+      summary,
+      stores: stores.filter((x) => !x.is_deleted).map((x) => ({
+        storeId: x.id, name: x.name, isActive: Boolean(x.is_active), isDeleted: false,
+        generalMenuCount: generalCount.get(x.id) || 0,
+        dailyMenuCounts: Object.fromEntries(week.dates.map((d) => [d, dailyCount.get(`${x.id}:${d}`) || 0])),
+        menuCountsByDate: Object.fromEntries(week.dates.map((d) => [d, menuCountOf(x.id, d)])),
+      })),
+      holidayDates: [...holidaySet],
+      recurring: recurring.filter((r) => !storeById.get(r.store_id)?.is_deleted).map((r) => ({
+        storeId: r.store_id, storeName: storeById.get(r.store_id)?.name || '未命名店家', cutoffTime: r.cutoff_time,
+        storeIsActive: Boolean(storeById.get(r.store_id)?.is_active), generalMenuCount: generalCount.get(r.store_id) || 0,
+      })),
+      sessions: sessionRows,
     };
   },
   async adminSaveRecurring(data, ctx) {
     const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
-    if (!store) throw appError('NOT_FOUND', '店家不存在。');
+    if (!store) throw appError('NOT_FOUND', '店家不存在或已刪除。');
     const enabled = reqBool(data.enabled, true, '固定店家開關');
     if (enabled) {
+      if (!store.is_active) throw appError('CLOSED', `「${store.name}」目前停用，請先啟用店家再設為固定店家。`);
       const cutoffTime = reqTime(data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
       if (!cutoffTime) throw appError('INVALID_INPUT', '請選擇每天截止時間。');
-      await qRun(ctx.db, `INSERT INTO recurring_menu (id, class_id, store_id, cutoff_time, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?) ON CONFLICT(class_id, store_id) DO UPDATE SET cutoff_time = excluded.cutoff_time, is_active = 1, updated_at = excluded.updated_at`, [uuid(), ctx.classId, store.id, cutoffTime, nowMs(), nowMs()]);
-      // 展開未來 14 天場次（放假除外、已有場次不重複）
-      const holidays = await qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ?', [ctx.classId, taipeiDateString()]);
-      const holidaySet = new Set(holidays.map((h) => h.holiday_date));
-      const today = taipeiDateString();
-      let created = 0;
-      for (let i = 0; i < 14; i++) {
-        const d = new Date(today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + i);
-        const dateStr = d.toISOString().slice(0, 10);
-        if (holidaySet.has(dateStr)) continue;
-        const cutoffMs = taipeiLocalToMs(dateStr, cutoffTime);
-        if (cutoffMs <= nowMs()) continue;
-        const ins = await qRun(ctx.db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
-          SELECT ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, 0, 1, 0, 0, ?, ?
-          WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0)`,
-          [uuid(), ctx.classId, store.id, dateStr, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(dateStr), nowMs(), nowMs(), ctx.classId, store.id, dateStr]);
-        created += ins.meta?.changes || 0;
-      }
-      return { ok: true, created };
+      await qRun(ctx.db, `INSERT INTO recurring_menu (id, class_id, store_id, cutoff_time, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)
+        ON CONFLICT(class_id, store_id) DO UPDATE SET cutoff_time = excluded.cutoff_time, is_active = 1, updated_at = excluded.updated_at`,
+        [uuid(), ctx.classId, store.id, cutoffTime, nowMs(), nowMs()]);
+      const expanded = await expandRecurringStore(ctx.db, ctx.classId, store, cutoffTime);
+      await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveRecurring', 'store', store.id, { enabled: true, cutoffTime, ...expanded });
+      return { ok: true, storeId: store.id, storeName: store.name, cutoffTime, ...expanded };
     }
-    await qRun(ctx.db, 'UPDATE recurring_menu SET is_active = 0, updated_at = ? WHERE class_id = ? AND store_id = ?', [nowMs(), ctx.classId, store.id]);
-    return { ok: true };
+    const res = await qRun(ctx.db, 'UPDATE recurring_menu SET is_active = 0, updated_at = ? WHERE class_id = ? AND store_id = ?', [nowMs(), ctx.classId, store.id]);
+    const retained = await qOne(ctx.db, 'SELECT COUNT(*) AS c FROM sessions WHERE class_id = ? AND store_id = ? AND order_date >= ? AND is_deleted = 0', [ctx.classId, store.id, taipeiDateString()]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSaveRecurring', 'store', store.id, { enabled: false, retainedSessions: Number(retained?.c || 0) });
+    return { ok: true, disabled: res.meta?.changes || 0, retainedSessions: Number(retained?.c || 0) };
   },
   async adminClearRecurring(_data, ctx) {
     const recurring = await qAll(ctx.db, 'SELECT * FROM recurring_menu WHERE class_id = ? AND is_active = 1', [ctx.classId]);
     if (!recurring.length) throw appError('INVALID_INPUT', '目前沒有啟用中的固定店家。');
     const storeIds = [...new Set(recurring.map((r) => r.store_id))];
+    const stores = await qAll(ctx.db, `SELECT id, name FROM stores WHERE class_id = ? AND id IN (${storeIds.map(() => '?').join(',')})`, [ctx.classId, ...storeIds]);
     const today = taipeiDateString();
     const sessions = await qAll(ctx.db, `SELECT * FROM sessions WHERE store_id IN (${storeIds.map(() => '?').join(',')}) AND class_id = ? AND is_deleted = 0 AND order_date >= ?`, [...storeIds, ctx.classId, today]);
-    let deletedSessions = 0, refundedOrders = 0;
-    for (const s of sessions) await qRun(ctx.db, 'UPDATE sessions SET is_open = 0, updated_at = ? WHERE id = ?', [nowMs(), s.id]);
-    for (const s of sessions) {
-      const orders = await qAll(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND is_deleted = 0', [s.id]);
-      for (const o of orders) { await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: o.user_id, orderId: o.id, note: '場次取消退款' })); refundedOrders++; }
-      await qRun(ctx.db, 'UPDATE sessions SET is_deleted = 1, is_open = 0, updated_at = ? WHERE id = ?', [nowMs(), s.id]);
-      deletedSessions++;
-    }
-    for (const r of recurring) await qRun(ctx.db, 'UPDATE recurring_menu SET is_active = 0, updated_at = ? WHERE id = ?', [nowMs(), r.id]);
-    return { ok: true, clearedRecurring: recurring.length, deletedSessions, refundedOrders };
+    const r = await refundAndDeleteSessions(ctx, sessions, '場次取消退款');
+    for (const rec of recurring) await qRun(ctx.db, 'UPDATE recurring_menu SET is_active = 0, updated_at = ? WHERE id = ?', [nowMs(), rec.id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminClearRecurring', 'recurring', storeIds.join(','), { clearedRecurring: recurring.length, ...r });
+    return { ok: true, clearedRecurring: recurring.length, storeNames: stores.map((x) => x.name), deletedSessions: r.deletedSessions, refundedOrders: r.refundedOrders, refundedTotal: r.refundedTotal };
   },
 
   // ---- 總覽 / 帳號 / 設定 ----
@@ -330,7 +560,7 @@ export const adminActions = {
       adminTopUp: '儲值', placeOrder: '訂餐', updateOrder: '改單', deleteOrder: '取消訂單',
       adminSettleCash: '現金結帳', adminConfirmPickup: '取餐標記', adminManualBalance: '手動調帳',
       adminPartialPay: '部分繳費', refundOrder: '退款', adminCreateUser: '新增帳號',
-      adminBroadcast: '廣播', adminPublishWeek: '公布本週', adminSaveSession: '儲存場次',
+      adminBroadcast: '廣播', adminPublishWeek: '公布場次週', adminSaveSession: '儲存場次', adminSetWeekCutoff: '整週改截止', adminUpdateSessionCutoff: '改場次截止', adminUpdateSessionDate: '搬移場次', adminCloseSession: '關閉場次', adminReopenSession: '重新開放場次', adminDeleteSession: '刪除場次', adminSetHoliday: '設定放假', adminRemoveHoliday: '取消放假', adminSaveRecurring: '固定店家設定', adminClearRecurring: '取消全部固定店家', adminDeleteDailyMenu: '刪除整日每日菜單', adminDeleteDailyMenuItem: '刪除每日菜單品項', adminClearDailyMenus: '清除整月每日菜單', adminImportMonthlyMenu: '匯入月菜單', adminImportVendorMenu: '匯入廠商菜單',
     };
     // 金額欄位（皆為「分」，換算為元；依序取第一個出現的數字欄位）
     const AMOUNT_KEYS = ['amountCents', 'totalCents', 'refundedCents', 'refundedTotalCents', 'settledCents', 'appliedCents', 'amount'];
@@ -688,71 +918,140 @@ export const adminActions = {
   // ---- 每日菜單（menu_items 以 menu_date 區分；舊系統另有每日菜單頁）----
   async adminGetDailyMenus(data, ctx) {
     const month = reqStr(data.month || taipeiDateString().slice(0, 7), 7);
-    if (!/^\d{4}-\d{2}$/.test(month)) throw appError('INVALID_INPUT', '月份格式不正確。');
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw appError('INVALID_INPUT', '月份格式不正確。');
     const nextMonth = month.slice(5, 7) === '12' ? `${Number(month.slice(0, 4)) + 1}-01` : `${month.slice(0, 5)}${String(Number(month.slice(5, 7)) + 1).padStart(2, '0')}`;
-    const rows = await qAll(ctx.db, "SELECT mi.* FROM menu_items mi JOIN stores st ON st.id = mi.store_id AND st.is_deleted = 0 WHERE mi.class_id = ? AND mi.menu_date >= ? AND mi.menu_date < ? AND mi.is_deleted = 0 ORDER BY mi.menu_date ASC, mi.sort_order ASC LIMIT 2000", [ctx.classId, month + '-01', nextMonth + '-01']);
-    return { month, items: rows.map((m) => ({ itemId: m.id, storeId: m.store_id, name: m.name, dish: m.dish || '', price: money(m.price_cents), menuDate: m.menu_date, options: JSON.parse(m.options_json || '[]') })) };
+    const [rows, sessions, holidays] = await Promise.all([
+      qAll(ctx.db, `SELECT mi.*, st.name AS store_name, st.is_active AS store_is_active FROM menu_items mi
+        JOIN stores st ON st.id = mi.store_id AND st.is_deleted = 0
+        WHERE mi.class_id = ? AND mi.menu_date >= ? AND mi.menu_date < ? AND mi.is_deleted = 0
+        ORDER BY mi.menu_date ASC, st.sort_order ASC, mi.sort_order ASC, mi.id ASC LIMIT 3000`, [ctx.classId, month + '-01', nextMonth + '-01']),
+      qAll(ctx.db, `SELECT s.*, st.name AS store_name FROM sessions s JOIN stores st ON st.id = s.store_id
+        WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date < ? AND s.is_deleted = 0
+        ORDER BY s.order_date ASC, s.cutoff_at ASC`, [ctx.classId, month + '-01', nextMonth + '-01']),
+      qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date < ?', [ctx.classId, month + '-01', nextMonth + '-01']),
+    ]);
+    const holidaySet = new Set(holidays.map((h) => h.holiday_date));
+    const itemRows = rows.map((m) => ({ itemId: m.id, storeId: m.store_id, storeName: m.store_name, storeIsActive: Boolean(m.store_is_active), name: m.name, dish: m.dish || '', price: money(m.price_cents), menuDate: m.menu_date, isActive: Boolean(m.is_active), options: JSON.parse(m.options_json || '[]') }));
+    const sessionRows = [];
+    for (const sess of sessions) {
+      const menuCount = await menuCountFor(ctx.db, ctx.classId, sess.store_id, sess.order_date);
+      const stats = await sessionOrderStats(ctx.db, sess.id);
+      sessionRows.push({
+        sessionId: sess.id, storeId: sess.store_id, storeName: sess.store_name, orderDate: sess.order_date,
+        cutoffTime: sess.cutoff_iso, isOpen: Boolean(sess.is_open), isClosed: Boolean(sess.closed_at),
+        ...sessionStatus(sess, { menuCount, isHoliday: holidaySet.has(sess.order_date) }), orderCount: stats.orderCount,
+      });
+    }
+    const dates = [...new Set([...itemRows.map((x) => x.menuDate), ...sessionRows.map((x) => x.orderDate)])].sort();
+    const days = dates.map((date) => ({
+      date, weekday: weekdayName(date), isHoliday: holidaySet.has(date),
+      items: itemRows.filter((x) => x.menuDate === date),
+      sessions: sessionRows.filter((x) => x.orderDate === date),
+    }));
+    return { month, items: itemRows, sessions: sessionRows, days, holidayDates: [...holidaySet], emptySessionCount: sessionRows.filter((x) => !x.hasMenu).length };
   },
   async adminDeleteDailyMenu(data, ctx) {
     const date = reqStr(data.date, 10);
     if (!isValidDateStr(date)) throw appError('INVALID_INPUT', '日期格式不正確。');
-    await qRun(ctx.db, "UPDATE menu_items SET is_deleted = 1, updated_at = ? WHERE class_id = ? AND menu_date = ?", [nowMs(), ctx.classId, date]);
-    return { ok: true };
+    const storeId = data.storeId ? reqId(data.storeId) : null;
+    const pairs = await qAll(ctx.db, `SELECT DISTINCT store_id FROM menu_items WHERE class_id = ? AND menu_date = ? AND is_deleted = 0 ${storeId ? 'AND store_id = ?' : ''}`,
+      storeId ? [ctx.classId, date, storeId] : [ctx.classId, date]);
+    const sessions = [];
+    for (const pair of pairs) {
+      sessions.push(...await qAll(ctx.db, 'SELECT * FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0', [ctx.classId, pair.store_id, date]));
+    }
+    const r = await refundAndDeleteSessions(ctx, sessions, '每日菜單刪除退款');
+    const del = await qRun(ctx.db, `UPDATE menu_items SET is_deleted = 1, is_active = 0, updated_at = ? WHERE class_id = ? AND menu_date = ? AND is_deleted = 0 ${storeId ? 'AND store_id = ?' : ''}`,
+      storeId ? [nowMs(), ctx.classId, date, storeId] : [nowMs(), ctx.classId, date]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminDeleteDailyMenu', 'dailyMenu', date, { storeId, deletedItems: del.meta?.changes || 0, ...r });
+    return { ok: true, date, deletedItems: del.meta?.changes || 0, deletedSessions: r.deletedSessions, refundedOrders: r.refundedOrders, refundedTotal: r.refundedTotal };
   },
   async adminDeleteDailyMenuItem(data, ctx) {
-    const res = await qRun(ctx.db, 'UPDATE menu_items SET is_deleted = 1, updated_at = ? WHERE id = ? AND class_id = ?', [nowMs(), reqId(data.itemId), ctx.classId]);
-    if (!res.meta?.changes) throw appError('NOT_FOUND', '找不到品項。');
+    const item = await qOne(ctx.db, 'SELECT * FROM menu_items WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.itemId), ctx.classId]);
+    if (!item) throw appError('NOT_FOUND', '找不到品項。');
+    await qRun(ctx.db, 'UPDATE menu_items SET is_deleted = 1, is_active = 0, updated_at = ? WHERE id = ? AND class_id = ?', [nowMs(), item.id, ctx.classId]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminDeleteDailyMenuItem', 'menuItem', item.id, { menuDate: item.menu_date, storeId: item.store_id });
     return { ok: true };
   },
   async adminClearDailyMenus(data, ctx) {
     const month = reqStr(data.month || taipeiDateString().slice(0, 7), 7);
-    if (!/^\d{4}-\d{2}$/.test(month)) throw appError('INVALID_INPUT', '月份格式不正確。');
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw appError('INVALID_INPUT', '月份格式不正確。');
     const nextMonth = month.slice(5, 7) === '12' ? `${Number(month.slice(0, 4)) + 1}-01` : `${month.slice(0, 5)}${String(Number(month.slice(5, 7)) + 1).padStart(2, '0')}`;
-    const sessions = await qAll(ctx.db, 'SELECT * FROM sessions WHERE class_id = ? AND order_date >= ? AND order_date < ? AND is_deleted = 0', [ctx.classId, month + '-01', nextMonth + '-01']);
-    let deletedItems = 0, deletedSessions = 0, refundedOrders = 0;
-    for (const s of sessions) await qRun(ctx.db, 'UPDATE sessions SET is_open = 0, updated_at = ? WHERE id = ?', [nowMs(), s.id]);
-    const r1 = await qRun(ctx.db, "UPDATE menu_items SET is_deleted = 1, updated_at = ? WHERE class_id = ? AND menu_date >= ? AND menu_date < ?", [nowMs(), ctx.classId, month + '-01', nextMonth + '-01']);
-    deletedItems = r1.meta?.changes || 0;
-    for (const s of sessions) {
-      const orders = await qAll(ctx.db, 'SELECT * FROM orders WHERE session_id = ? AND is_deleted = 0', [s.id]);
-      for (const o of orders) { await withConflictRetry(() => refundOrder(ctx.db, { classId: ctx.classId, userId: o.user_id, orderId: o.id, note: '每日菜單清除退款' })); refundedOrders++; }
-      await qRun(ctx.db, 'UPDATE sessions SET is_deleted = 1, is_open = 0, updated_at = ? WHERE id = ?', [nowMs(), s.id]);
-      deletedSessions++;
+    // 只刪「有每日菜單品項的 store+date」對應場次；同月其他店家／手動場次不可誤刪。
+    const pairs = await qAll(ctx.db, `SELECT DISTINCT store_id, menu_date FROM menu_items
+      WHERE class_id = ? AND menu_date >= ? AND menu_date < ? AND is_deleted = 0`, [ctx.classId, month + '-01', nextMonth + '-01']);
+    const sessions = [];
+    for (const pair of pairs) {
+      sessions.push(...await qAll(ctx.db, 'SELECT * FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0', [ctx.classId, pair.store_id, pair.menu_date]));
     }
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminClearDailyMenus', 'month', month, { deletedItems, deletedSessions, refundedOrders });
-    return { ok: true, deletedItems, deletedSessions, refundedOrders };
+    const r = await refundAndDeleteSessions(ctx, sessions, '每日菜單清除退款');
+    const del = await qRun(ctx.db, 'UPDATE menu_items SET is_deleted = 1, is_active = 0, updated_at = ? WHERE class_id = ? AND menu_date >= ? AND menu_date < ? AND is_deleted = 0', [nowMs(), ctx.classId, month + '-01', nextMonth + '-01']);
+    const deletedItems = del.meta?.changes || 0;
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminClearDailyMenus', 'month', month, { deletedItems, deletedSessions: r.deletedSessions, refundedOrders: r.refundedOrders, refundedTotalCents: r.refundedTotalCents });
+    return { ok: true, deletedItems, deletedSessions: r.deletedSessions, refundedOrders: r.refundedOrders, refundedTotal: r.refundedTotal };
   },
   async adminImportMonthlyMenu(data, ctx) {
-    // 接受 AI 辨識後的 entries（前端預覽確認後才寫入），不是直接寫原始 AI 輸出
-    const store = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
-    if (!store) throw appError('NOT_FOUND', '找不到店家。');
     if (!Array.isArray(data.entries)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
-    const entries = data.entries;
-    let saved = 0;
-    const stmts = [];
-    for (const e of entries.slice(0, 200)) {
-      if (!e || typeof e !== 'object' || Array.isArray(e)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
-      if (!isValidDateStr(e.date) || !Array.isArray(e.items)) continue;
-      for (const it of e.items.slice(0, 100)) {
-        if (!it || typeof it !== 'object' || Array.isArray(it)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
-        let name, priceCents, options;
-        try {
-          name = reqStr(it.name, 80);
-          priceCents = reqMoney(it.price, { allowZero: true, name: '品項價格' });
-          options = normalizeOptions(it.options);
-        } catch { continue; }
-        if (!name) continue;
-        stmts.push(stmt(ctx.db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)',
-          [uuid(), ctx.classId, store.id, name, reqStr(it.dish || '', 80), priceCents, JSON.stringify(options), e.date, it.vegetarian === true ? 1 : 0, reqInt(it.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]));
-        saved++;
-      }
+    if (data.entries.length > 200) throw appError('INVALID_INPUT', '單次最多匯入 200 天。');
+    const cutoffTime = reqTime(data.defaultCutoff || data.cutoffTime || '10:00') || '10:00';
+    let selectedStore = null;
+    if (data.storeId) {
+      selectedStore = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
+      if (!selectedStore) throw appError('NOT_FOUND', '找不到店家。');
     }
-    if (stmts.length) await ctx.db.batch(stmts);
-    return { ok: true, saved };
+    let saved = 0, createdItems = 0, createdSessions = 0, createdStores = 0;
+    for (const entry of data.entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
+      if (!isValidDateStr(entry.date) || !Array.isArray(entry.items) || !entry.items.length) continue;
+      let store = selectedStore;
+      const entryStoreName = reqStr(entry.store || entry.storeName || '', 60);
+      if (entryStoreName) {
+        store = await findOrCreateStoreByName(ctx.db, ctx.classId, entryStoreName);
+        if (store.created) createdStores++;
+      }
+      if (!store) throw appError('INVALID_INPUT', '請選擇要寫入的店家。');
+      let entrySaved = 0;
+      for (const item of entry.items.slice(0, 100)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
+        try {
+          const r = await upsertDailyItem(ctx.db, ctx.classId, store.id, entry.date, item);
+          saved += r.saved; createdItems += r.created; entrySaved += r.saved;
+        } catch (e) { if (e?.code === 'INVALID_INPUT') continue; throw e; }
+      }
+      if (entrySaved) createdSessions += (await ensureDraftSession(ctx.db, ctx.classId, store.id, entry.date, cutoffTime)).created;
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminImportMonthlyMenu', 'dailyMenu', selectedStore?.id || '', { saved, createdItems, createdSessions, createdStores });
+    return { ok: true, saved, items: saved, createdItems, sessions: createdSessions, createdSessions, stores: createdStores };
   },
   async adminImportVendorMenu(data, ctx) {
-    // 同 adminImportMonthlyMenu，但以「一般菜單（1970-01-01）」寫入
+    // entries + storeName：舊系統廠商月菜單，整合至「內訂」、品項加廠商前綴、每天建草稿場次。
+    if (Array.isArray(data.entries)) {
+      const storeName = reqStr(data.storeName || data.vendor || '', 60);
+      if (!storeName) throw appError('INVALID_INPUT', '請輸入廠商名稱。');
+      if (!data.entries.length) throw appError('INVALID_INPUT', '沒有可匯入的菜單資料。');
+      if (data.entries.length > 200) throw appError('INVALID_INPUT', '單次最多匯入 200 天。');
+      const dailyStore = await findOrCreateStoreByName(ctx.db, ctx.classId, '內訂');
+      let saved = 0, createdItems = 0, createdSessions = 0;
+      for (const entry of data.entries) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
+        if (!isValidDateStr(entry.date) || !Array.isArray(entry.items) || !entry.items.length) continue;
+        let entrySaved = 0;
+        for (const item of entry.items.slice(0, 100)) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
+          try {
+            const r = await upsertDailyItem(ctx.db, ctx.classId, dailyStore.id, entry.date, item, `${storeName}-`);
+            saved += r.saved; createdItems += r.created; entrySaved += r.saved;
+          } catch (e) { if (e?.code === 'INVALID_INPUT') continue; throw e; }
+        }
+        if (entrySaved) createdSessions += (await ensureDraftSession(ctx.db, ctx.classId, dailyStore.id, entry.date, '10:00')).created;
+      }
+      await audit(ctx.db, ctx.classId, ctx.user.id, 'adminImportVendorMenu', 'store', dailyStore.id, { vendor: storeName, saved, createdItems, createdSessions });
+      return { ok: true, storeId: dailyStore.id, storeName: dailyStore.name, saved, createdItems, createdSessions, sessions: createdSessions };
+    }
+    // items + storeId：單張一般菜單匯入（AI 拍照辨識），寫入指定店家一般菜單。
     if (!Array.isArray(data.items)) throw appError('INVALID_INPUT', '品項清單格式不正確。');
-    return coreActions.adminBatchSaveMenuItems({ ...data, items: data.items.map((i) => (i && typeof i === 'object' && !Array.isArray(i) ? { ...i, menuDate: '1970-01-01' } : i)) }, ctx);
+    const r = await coreActions.adminBatchSaveMenuItems({ ...data, items: data.items.map((i) => (i && typeof i === 'object' && !Array.isArray(i) ? { ...i, menuDate: '1970-01-01' } : i)) }, ctx);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminImportVendorMenu', 'store', data.storeId || '', { saved: r.saved, generalMenu: true });
+    return r;
   },
 };
