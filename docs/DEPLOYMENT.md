@@ -235,3 +235,22 @@
   Worker deployment etag `9245ee67…`（plain_text vars、D1、VAPID secrets、Cron `0 * * * *` 保留並驗證）；
   Pages 線上 sw v15、app.js／styles.css 含核銷分組、捲軸保留與固定底欄，health／CORS 驗證通過。
   iPhone 真機渲染、捲軸手感、底欄與底部導覽重疊仍待使用者實測。
+
+## 總覽當天品項整理（2026-12-14）
+
+- 總覽新增「品項整理」區塊（摘要之後、訂單明細之前，預設展開；查詢其他日期同步顯示該日）：
+  後端 `loadDaySummary` 聚合全部當天訂單回傳 `itemSummary`，依店家分組，
+  同品項同選項組合（群組／名稱／加價）與同單價才合併、選項不同分列，
+  品項依份數多到少；每店顯示訂單筆數、總份數、金額，
+  有備註訂單在店家下集中列出（座號／姓名／備註／品項）。
+- 金額對齊：品項小計加總與訂單總額比對，差額（舊資料明細差異）會標示並以訂單總額為準；
+  請客折抵另列折抵金額與折抵後應付，不混入品項小計。
+- 「複製品項整理」複製純文字（店家、品項×份數、選項、備註、總額）供傳店家，不自動對外傳送。
+- 訂單明細超過 30 筆可「顯示全部／收合」，不再看不到後段訂單；空狀態顯示尚無訂單。
+- 本機測試：validate 137/137（含品項整理金額對齊斷言）、security 46/46、exception 379/379、
+  test-item-summary PASS（多店家／多選項／備註／請客合成 render 與複製文字、XSS 跳脫）、
+  test-verify-order-detail、test-scroll-sticky-footer、test-global-static、test-session-settings PASS。
+- 部署：GitHub `cc085b04`（sw v16）；Worker deployment `db7a85c28c64421aa1e0075b6cdd9002`
+  （plain_text vars、D1、VAPID secrets、Cron `0 * * * *` 保留並驗證）；
+  Pages 線上 sw v16、app.js 含品項整理，health／CORS／未登入拒絕驗證通過。
+  iPhone 真機渲染與複製手感仍待使用者實測。
