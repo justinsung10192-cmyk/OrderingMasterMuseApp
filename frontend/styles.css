@@ -391,3 +391,20 @@ body.modal-open{overflow:hidden}
  .modal-footer-actions .btn.cta{flex:1 1 55%}
  .order-footer-total{margin-left:0;width:100%;text-align:right}
 }
+
+/* 2026-12-14：總覽當天品項整理 */
+.item-summary{border:1.5px solid var(--line);border-radius:18px;padding:16px;margin:16px 0;background:#fffdf8;text-align:left}
+.item-summary-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.item-summary-head h3{font-size:19px;margin:0}
+.item-summary-head .btn{min-height:50px}
+.item-summary-total{font-size:17px;margin:10px 0 4px}
+.item-summary-store{border-top:1.5px solid var(--line);padding:14px 0 4px;margin-top:12px}
+.item-summary-store-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:18px}
+.item-summary-store-head span{color:var(--muted);font-weight:800}
+.item-summary-row{padding:10px 0;border-bottom:1px dashed var(--line)}
+.item-summary-row:last-child{border-bottom:0}
+.item-summary-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:17px;overflow-wrap:anywhere}
+.item-summary-price{display:flex;justify-content:space-between;gap:12px;margin-top:3px;flex-wrap:wrap}
+.item-summary-notes{margin-top:12px}
+.item-summary-notes .order-note{margin:8px 0}
+@media (max-width:520px){.item-summary{padding:14px}.item-summary-head .btn{width:100%}}

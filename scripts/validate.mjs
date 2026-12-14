@@ -207,6 +207,8 @@ async function main() {
   await mustFail('adminGetDashboard', {}, stu01, '學生呼叫管理員 API 被拒', 'FORBIDDEN');
   const dash = await must('adminGetDashboard', {}, adminToken, '管理員總覽');
   check('總覽含今日訂單', (dash?.totalOrders || 0) >= 1);
+  check('總覽品項整理金額與訂單總額對齊', dash?.itemSummary?.orderCount === dash?.totalOrders && dash?.itemSummary?.differenceCents === 0 && Math.abs((dash?.itemSummary?.totalAmount || 0) - (dash?.totalAmount || 0)) < 0.001 && (dash?.itemSummary?.stores || []).every((g) => g.items.reduce((x, i) => x + i.subtotalCents, 0) === g.itemTotalCents), JSON.stringify(dash?.itemSummary).slice(0, 300));
+  check('總覽品項整理含份數與店家分組', (dash?.itemSummary?.totalQuantity || 0) >= 1 && (dash?.itemSummary?.stores || []).length >= 1);
   // 不同餘額加總：01 儲值 $30.50、02 儲值 $12.25（此時其餘帳號皆 0）→ 總額應為 $42.75
   const u02 = users.users.find((u) => u.studentNo === '02');
   await must('adminTopUp', { userId: u01.id, amount: 30.5 }, adminToken, '總餘額測試：01 儲值 $30.50');

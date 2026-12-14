@@ -71,13 +71,61 @@ function orderCardHtml(o, { title = '', actions = '' } = {}) {
   </article>`;
 }
 
+
+function itemSummaryHtml(d) {
+  const sum = d?.itemSummary;
+  const date = sum?.date || d?.date || '';
+  if (!sum || !sum.orderCount) {
+    return `<section class="item-summary" aria-label="當天品項整理"><div class="item-summary-head"><h3>${esc(date)} 品項整理</h3></div><p class="muted">這天尚無訂單，沒有品項需要整理。</p></section>`;
+  }
+  const storeHtml = (sum.stores || []).map((g) => `
+    <div class="item-summary-store">
+      <div class="item-summary-store-head"><b>${esc(g.storeName)}</b><span>${esc(g.orderCount)} 筆 · 共 ${esc(g.totalQuantity)} 份 · ${money(g.totalAmount)}</span></div>
+      <div class="item-summary-items">${(g.items || []).map((i) => `
+        <div class="item-summary-row">
+          <div class="item-summary-main"><b>${esc(i.name)}</b><span class="order-qty">× ${esc(i.quantity)}</span></div>
+          <div class="item-summary-price"><span class="muted">單價 ${money(i.unitPrice)}</span><b>${money(i.subtotal)}</b></div>
+          ${(i.options || []).length ? `<div class="order-options">${i.options.map((op) => `<span class="option-tag">${op.group ? `<span class="option-group">${esc(op.group)}：</span>` : ''}${esc(op.name)}${Number(op.price) > 0 ? ` <b>+${money(op.price)}</b>` : ''}</span>`).join('')}</div>` : ''}
+        </div>`).join('') || '<p class="muted">無品項明細。</p>'}</div>
+      ${Number(g.differenceCents) ? `<p class="status-pill warn">品項小計 ${money(g.itemTotalAmount)}，與訂單總額差 ${money(g.differenceAmount)}（舊資料明細差額），以訂單總額 ${money(g.totalAmount)} 為準。</p>` : ''}
+      ${Number(g.treatCovered) > 0 ? `<p class="muted">請客折抵 ${money(g.treatCovered)} · 折抵後應付 ${money(g.netAmount)}</p>` : ''}
+      ${(g.notes || []).length ? `<div class="item-summary-notes"><b>備註（${esc(g.notes.length)} 筆）</b>${g.notes.map((n) => `<div class="order-note"><span class="order-note-label">${esc(n.seatNo)} ${esc(n.studentName)}</span><span>${esc(n.note)}${n.items ? `<br><span class="muted">${esc(n.items)}</span>` : ''}</span></div>`).join('')}</div>` : ''}
+    </div>`).join('');
+  return `<section class="item-summary" aria-label="當天品項整理">
+    <div class="item-summary-head"><h3>${esc(date)} 品項整理</h3><button class="btn secondary" data-action="copy-item-summary">複製品項整理</button></div>
+    <p class="item-summary-total">全日 ${esc(sum.orderCount)} 筆 · 共 ${esc(sum.totalQuantity)} 份 · 總額 <b>${money(sum.totalAmount)}</b>${Number(sum.treatCovered) > 0 ? ` · 請客折抵 ${money(sum.treatCovered)} · 折抵後 ${money(sum.netAmount)}` : ''}</p>
+    ${Number(sum.differenceCents) ? `<p class="status-pill warn">品項小計 ${money(sum.itemTotalAmount)}，與訂單總額差 ${money(sum.differenceAmount)}，以訂單總額為準。</p>` : ''}
+    ${storeHtml}
+  </section>`;
+}
+function itemSummaryText(d) {
+  const sum = d?.itemSummary;
+  if (!sum || !sum.orderCount) return `${d?.date || ''} 品項整理\n這天尚無訂單。`;
+  const lines = [`【${sum.date} 品項整理】`, `全日 ${sum.orderCount} 筆 · 共 ${sum.totalQuantity} 份 · 總額 $${sum.totalAmount}`];
+  if (Number(sum.treatCovered) > 0) lines.push(`請客折抵 $${sum.treatCovered} · 折抵後應付 $${sum.netAmount}`);
+  if (Number(sum.differenceCents)) lines.push(`（品項小計 $${sum.itemTotalAmount}，與訂單總額差 $${sum.differenceAmount}，以訂單總額為準）`);
+  for (const g of sum.stores || []) {
+    lines.push('', `【${g.storeName}】${g.orderCount} 筆 · 共 ${g.totalQuantity} 份 · $${g.totalAmount}`);
+    for (const i of g.items || []) {
+      const opts = (i.options || []).map((op) => `${op.group ? op.group + '：' : ''}${op.name}${Number(op.price) > 0 ? `(+$${op.price})` : ''}`).join('、');
+      lines.push(`- ${i.name} × ${i.quantity}${opts ? `（${opts}）` : ''} $${i.subtotal}`);
+    }
+    if (Number(g.treatCovered) > 0) lines.push(`請客折抵 $${g.treatCovered} · 折抵後應付 $${g.netAmount}`);
+    if ((g.notes || []).length) {
+      lines.push('備註：');
+      for (const n of g.notes) lines.push(`- ${n.seatNo} ${n.studentName}：${n.note}${n.items ? `（${n.items}）` : ''}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 const state = {
   token: (() => { try { return localStorage.getItem('meal.token') || ''; } catch (_) { return ''; } })(),
   user: null, boot: null, view: 'order', adminTab: 'dashboard',
   config: null, sessionDetail: null, selections: {}, note: '',
   wallet: null, votes: null, calendar: null, changelog: [],
   menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(), orderFilter: 'all', userSearch: '', scheduleOpenDates: new Set(), dailyOpenDates: new Set(),
-  admin: { dashboard: null, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0 },
+  admin: { dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0 },
   verify: null, scanner: null, qrTimer: null,
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
@@ -1148,7 +1196,8 @@ function renderAdmin() {
       <div class="row"><button class="btn secondary" data-action="duty-set">指派值日</button><button class="btn secondary" data-action="duty-clear">清除今日值日</button></div>
       <details class="compact-details"><summary>未繳清名單（${esc((d.unpaidDebtors || []).length)} 人）</summary>${(d.unpaidDebtors || []).slice(0, 20).map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無未繳。</p>'}</details>
       <details class="compact-details"><summary>逾期未結（${esc(overdue.length)} 人）</summary>${overdue.map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無逾期。</p>'}</details>
-      <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>今日訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(d.orders || []).slice(0, 30).map((o) => orderCardHtml(o, { title: `${o.seatNo || ''} ${o.studentName || ''}`.trim(), actions: `<button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消此訂單</button>` })).join('') || '<p class="muted">今日尚無訂單。</p>'}</details></div>
+      ${itemSummaryHtml(d)}
+      <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(state.admin.dashboardOrdersExpanded ? (d.orders || []) : (d.orders || []).slice(0, 30)).map((o) => orderCardHtml(o, { title: `${o.seatNo || ''} ${o.studentName || ''}`.trim(), actions: `<button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消此訂單</button>` })).join('') || '<p class="muted">這天尚無訂單。</p>'}${(d.orders || []).length > 30 ? `<button class="btn secondary block" data-action="dashboard-orders-toggle">${state.admin.dashboardOrdersExpanded ? '收合明細（只顯示前 30 筆）' : `顯示全部 ${esc((d.orders || []).length)} 筆明細`}</button>` : ''}</details></div>
       <details class="card compact-details scroll-anchor" id="dashboard-backup"><summary>備份</summary><p class="muted">匯出會分頁下載完整資料（每頁 500 筆），不截斷；密碼雜湊、PIN／QR 雜湊、AI 金鑰已剔除。</p><button class="btn secondary" data-action="export-backup">下載備份（JSON）</button>
       <p class="muted" style="margin-top:8px">還原備份請用離線遷移工具先驗證再匯入；線上還原需在設定頁的「還原備份」區上傳備份檔並輸入確認碼。</p></details>`;
   } else if (t === 'schedule' && (!state.admin.schedule || (state.admin.scheduleLoading && state.admin.schedule.weekLabel !== state.admin.scheduleWeek))) {
@@ -1767,7 +1816,9 @@ document.addEventListener('click', async (e) => {
         <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
       $('#btn-cal-ai-save').onclick = async () => { try { for (const ev of state.calAiEvents || []) await api('calendarCreate', { eventDate: ev.date, title: ev.title, description: ev.description || '', category: '' }); toast('已儲存。'); closeModal(); await navigate('calendar'); } catch (err) { toast(err.message); } };
     }
-    else if (a === 'day-summary') { const date = $('#day-pick').value; if (!date) return; state.admin.dashboard = await api('adminGetDaySummary', { date }); render(); }
+    else if (a === 'day-summary') { const date = $('#day-pick').value; if (!date) return; state.admin.dashboard = await api('adminGetDaySummary', { date }); state.admin.dashboardOrdersExpanded = false; render(); }
+    else if (a === 'dashboard-orders-toggle') { state.admin.dashboardOrdersExpanded = !state.admin.dashboardOrdersExpanded; render(); }
+    else if (a === 'copy-item-summary') { toast(await copyText(itemSummaryText(state.admin.dashboard)) ? '品項整理已複製。' : '複製失敗，請手動複製。'); }
     else if (a === 'duty-set') {
       const seat = prompt('值日座號（例如 05）'); if (!seat) return;
       const date = prompt('值日日期（YYYY-MM-DD）', taipeiToday()); if (!date) return;

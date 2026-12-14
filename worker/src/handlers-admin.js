@@ -102,22 +102,86 @@ async function loadDaySummary(db, classId, date) {
   const userById = new Map(users.map((u) => [u.id, u]));
   const stores = await qAll(db, 'SELECT * FROM stores WHERE class_id = ?', [classId]);
   const storeById = new Map(stores.map((s) => [s.id, s]));
-  let totalCents = 0, paidCents = 0, orderCount = 0, pickedUp = 0;
+  let totalCents = 0, paidCents = 0, orderCount = 0, pickedUp = 0, treatCoveredCents = 0;
   const byStore = new Map();
+  const sessionById = new Map(sessions.map((s) => [s.id, s]));
+  const storeRank = new Map();
+  sessions.forEach((s, idx) => { if (!storeRank.has(s.store_id)) storeRank.set(s.store_id, idx); });
+  const itemSummaryByStore = new Map();
   const detail = orders.map((o) => {
-    const s = sessions.find((x) => x.id === o.session_id);
+    const s = sessionById.get(o.session_id);
     const u = userById.get(o.user_id);
+    const storeId = s?.store_id || '';
+    const storeName = storeById.get(storeId)?.name || '未指定店家';
+    const rawItems = orderItems(o);
     totalCents += Number(o.total_cents || 0); paidCents += Number(o.prior_paid_cents || 0); orderCount++;
+    treatCoveredCents += Number(o.treat_covered_cents || 0);
     if (o.pickup_status === 'PickedUp') pickedUp++;
-    const key = s?.store_id || '';
-    const e = byStore.get(key) || { storeName: storeById.get(key)?.name || '未命名', totalCents: 0, count: 0 };
-    e.totalCents += Number(o.total_cents || 0); e.count++; byStore.set(key, e);
-    return { orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || date, storeName: storeById.get(s?.store_id)?.name || '未指定店家', seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', itemName: orderItems(o).map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、'), lines: orderLines(o), note: o.note || '', totalPrice: money(o.total_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
+    const e = byStore.get(storeId) || { storeId, storeName, totalCents: 0, count: 0 };
+    e.totalCents += Number(o.total_cents || 0); e.count++; byStore.set(storeId, e);
+    // 當天品項整理（後端聚合全部訂單，不受前端明細顯示筆數限制）：
+    // 同店、同品項、同選項組合（群組/名稱/加價）與同單價才合併，選項不同分列。
+    let group = itemSummaryByStore.get(storeId);
+    if (!group) {
+      group = { storeId, storeName, rank: storeRank.get(storeId) ?? 9999, orderCount: 0, totalQuantity: 0, totalCents: 0, treatCoveredCents: 0, items: new Map(), notes: [] };
+      itemSummaryByStore.set(storeId, group);
+    }
+    group.orderCount++;
+    group.totalCents += Number(o.total_cents || 0);
+    group.treatCoveredCents += Number(o.treat_covered_cents || 0);
+    for (const i of rawItems) {
+      const quantity = Number(i.quantity || 0);
+      if (!quantity) continue;
+      const unitPriceCents = Math.round(Number(i.unitPriceCents ?? Math.round(Number(i.unitPrice || 0) * 100)));
+      const lineTotalCents = Math.round(Number(i.lineTotalCents ?? unitPriceCents * quantity));
+      const options = (i.options || []).filter((op) => op?.name).map((op) => ({
+        name: String(op.name), group: String(op.group || ''),
+        priceCents: Math.round(Number(op.priceCents ?? Math.round(Number(op.price || 0) * 100))),
+      })).sort((a, b) => `${a.group}:${a.name}:${a.priceCents}`.localeCompare(`${b.group}:${b.name}:${b.priceCents}`, 'zh-Hant'));
+      const name = String(i.itemName || i.name || '未命名品項');
+      const key = JSON.stringify([i.itemId || '', name, unitPriceCents, options]);
+      const item = group.items.get(key) || { itemId: i.itemId || '', name, quantity: 0, unitPriceCents, subtotalCents: 0, options };
+      item.quantity += quantity;
+      item.subtotalCents += lineTotalCents;
+      group.items.set(key, item);
+      group.totalQuantity += quantity;
+    }
+    const note = String(o.note || '').trim();
+    if (note) group.notes.push({
+      seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', note,
+      items: rawItems.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || i.name || '未命名品項'}${(i.options || []).length ? `（${i.options.map((op) => op.name).join('、')}）` : ''}`).join('、'),
+    });
+    return { orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || date, storeName, seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', itemName: rawItems.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、'), lines: orderLines(o), note: o.note || '', totalPrice: money(o.total_cents), treatCovered: money(o.treat_covered_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
   });
+  const itemSummaryStores = [...itemSummaryByStore.values()]
+    .sort((a, b) => a.rank - b.rank || a.storeName.localeCompare(b.storeName, 'zh-Hant'))
+    .map((g) => {
+      const items = [...g.items.values()]
+        .sort((a, b) => b.quantity - a.quantity || b.subtotalCents - a.subtotalCents || a.name.localeCompare(b.name, 'zh-Hant'))
+        .map((i) => ({ ...i, unitPrice: money(i.unitPriceCents), subtotal: money(i.subtotalCents), options: i.options.map((op) => ({ ...op, price: money(op.priceCents) })) }));
+      const itemTotalCents = items.reduce((sum, i) => sum + i.subtotalCents, 0);
+      return {
+        storeId: g.storeId, storeName: g.storeName, orderCount: g.orderCount, totalQuantity: g.totalQuantity,
+        totalCents: g.totalCents, totalAmount: money(g.totalCents), itemTotalCents, itemTotalAmount: money(itemTotalCents),
+        differenceCents: g.totalCents - itemTotalCents, differenceAmount: money(g.totalCents - itemTotalCents),
+        treatCoveredCents: g.treatCoveredCents, treatCovered: money(g.treatCoveredCents),
+        netAmount: money(g.totalCents - g.treatCoveredCents), items,
+        notes: g.notes.sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo), 'zh-Hant', { numeric: true })),
+      };
+    });
+  const itemTotalCents = itemSummaryStores.reduce((sum, g) => sum + g.itemTotalCents, 0);
   return {
     date, sessions: sessions.map((s) => ({ sessionId: s.id, storeName: storeById.get(s.store_id)?.name || '', orderDate: s.order_date, cutoffTime: s.cutoff_iso, isOpen: Boolean(s.is_open), isTreat: Boolean(s.is_treat) })),
     totalOrders: orderCount, totalAmount: money(totalCents), paidAmount: money(paidCents), outstandingAmount: money(totalCents - paidCents), pickedUp,
+    treatCovered: money(treatCoveredCents), treatCoveredCents, netAmount: money(totalCents - treatCoveredCents),
     byStore: [...byStore.values()].map((e) => ({ ...e, totalAmount: money(e.totalCents) })),
+    itemSummary: {
+      date, orderCount, totalQuantity: itemSummaryStores.reduce((sum, g) => sum + g.totalQuantity, 0),
+      totalCents, totalAmount: money(totalCents), itemTotalCents, itemTotalAmount: money(itemTotalCents),
+      differenceCents: totalCents - itemTotalCents, differenceAmount: money(totalCents - itemTotalCents),
+      treatCoveredCents, treatCovered: money(treatCoveredCents), netAmount: money(totalCents - treatCoveredCents),
+      stores: itemSummaryStores,
+    },
     orders: detail,
   };
 }
