@@ -684,11 +684,14 @@ export const coreActions = {
 
   // ---- 菜單（管理）----
   async adminCatalog(_data, ctx) {
-    const stores = await qAll(ctx.db, 'SELECT * FROM stores WHERE class_id = ? AND is_deleted = 0 ORDER BY sort_order ASC', [ctx.classId]);
-    const items = await qAll(ctx.db, "SELECT mi.* FROM menu_items mi JOIN stores st ON st.id = mi.store_id AND st.is_deleted = 0 WHERE mi.class_id = ? AND mi.menu_date = '1970-01-01' AND mi.is_deleted = 0 ORDER BY mi.sort_order ASC, mi.id ASC", [ctx.classId]);
+    const [stores, items] = await Promise.all([
+      qAll(ctx.db, 'SELECT id, name, is_active, sort_order FROM stores WHERE class_id = ? AND is_deleted = 0 ORDER BY sort_order ASC', [ctx.classId]),
+      qAll(ctx.db, "SELECT mi.id, mi.store_id, mi.name, mi.dish, mi.price_cents, mi.is_active, mi.is_vegetarian, mi.sort_order, mi.options_json FROM menu_items mi JOIN stores st ON st.id = mi.store_id AND st.is_deleted = 0 WHERE mi.class_id = ? AND mi.menu_date = '1970-01-01' AND mi.is_deleted = 0 ORDER BY mi.sort_order ASC, mi.id ASC", [ctx.classId]),
+    ]);
+    // 精簡 payload：已刪除者查詢已排除，不再逐筆回 isDeleted/menuDate 常數欄位
     return {
-      stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active), isDeleted: Boolean(s.is_deleted), sortOrder: Number(s.sort_order || 0) })),
-      items: items.map((m) => ({ itemId: m.id, storeId: m.store_id, name: m.name, dish: m.dish || '', price: money(m.price_cents), priceCents: Number(m.price_cents || 0), menuDate: m.menu_date, isActive: Boolean(m.is_active), isDeleted: Boolean(m.is_deleted), vegetarian: Boolean(m.is_vegetarian), sortOrder: Number(m.sort_order || 0), options: JSON.parse(m.options_json || '[]') })),
+      stores: stores.map((s) => ({ storeId: s.id, name: s.name, isActive: Boolean(s.is_active), sortOrder: Number(s.sort_order || 0) })),
+      items: items.map((m) => ({ itemId: m.id, storeId: m.store_id, name: m.name, dish: m.dish || '', price: money(m.price_cents), priceCents: Number(m.price_cents || 0), isActive: Boolean(m.is_active), vegetarian: Boolean(m.is_vegetarian), sortOrder: Number(m.sort_order || 0), options: JSON.parse(m.options_json || '[]') })),
     };
   },
   async adminSaveStore(data, ctx) {

@@ -95,12 +95,13 @@ async function computeDuty(db, classId, date) {
 }
 
 async function loadDaySummary(db, classId, date) {
-  const sessions = await qAll(db, 'SELECT * FROM sessions WHERE class_id = ? AND order_date = ? AND is_deleted = 0 ORDER BY cutoff_at ASC', [classId, date]);
-  const sids = sessions.map((s) => s.id);
-  const orders = sids.length ? await qAll(db, 'SELECT o.* FROM orders o JOIN sessions s ON s.id = o.session_id WHERE s.class_id = ? AND s.order_date = ? AND s.is_deleted = 0 AND o.is_deleted = 0', [classId, date]) : [];
-  const users = await qAll(db, 'SELECT id, seat_no, student_no, student_name FROM users WHERE class_id = ?', [classId]);
+  const [sessions, orders, users, stores] = await Promise.all([
+    qAll(db, 'SELECT * FROM sessions WHERE class_id = ? AND order_date = ? AND is_deleted = 0 ORDER BY cutoff_at ASC', [classId, date]),
+    qAll(db, 'SELECT o.* FROM orders o JOIN sessions s ON s.id = o.session_id WHERE s.class_id = ? AND s.order_date = ? AND s.is_deleted = 0 AND o.is_deleted = 0', [classId, date]),
+    qAll(db, 'SELECT id, seat_no, student_no, student_name FROM users WHERE class_id = ?', [classId]),
+    qAll(db, 'SELECT * FROM stores WHERE class_id = ?', [classId]),
+  ]);
   const userById = new Map(users.map((u) => [u.id, u]));
-  const stores = await qAll(db, 'SELECT * FROM stores WHERE class_id = ?', [classId]);
   const storeById = new Map(stores.map((s) => [s.id, s]));
   let totalCents = 0, paidCents = 0, orderCount = 0, pickedUp = 0, treatCoveredCents = 0;
   const byStore = new Map();
@@ -612,19 +613,21 @@ export const adminActions = {
   // ---- 總覽 / 帳號 / 設定 ----
   async adminGetDashboard(data, ctx) {
     const date = isValidDateStr(data.date) ? data.date : taipeiDateString();
-    const summary = await loadDaySummary(ctx.db, ctx.classId, date);
-    const debtRows = await qAll(ctx.db, `SELECT o.user_id, u.seat_no, u.student_no, u.student_name, u.wallet_balance_cents,
+    const [summary, debtRows, dutyStudents, totals] = await Promise.all([
+      loadDaySummary(ctx.db, ctx.classId, date),
+      qAll(ctx.db, `SELECT o.user_id, u.seat_no, u.student_no, u.student_name, u.wallet_balance_cents,
         SUM(MAX(0, o.total_cents - o.prior_paid_cents)) AS debt_cents, COUNT(*) AS order_count
       FROM orders o LEFT JOIN users u ON u.id = o.user_id
       WHERE o.class_id = ? AND o.is_deleted = 0 AND o.payment_status IN ('UnpaidCash','PartiallyPaid')
-      GROUP BY o.user_id HAVING debt_cents > 0`, [ctx.classId]);
+      GROUP BY o.user_id HAVING debt_cents > 0`, [ctx.classId]),
+      computeDuty(ctx.db, ctx.classId, date),
+      walletTotals(ctx.db, ctx.classId),
+    ]);
     const debtMap = new Map(debtRows.map((r) => [r.user_id, {
       userId: r.user_id, seatNo: r.seat_no || '', studentNo: r.student_no || '',
       studentName: r.student_name || '已刪除帳號', debt: money(r.debt_cents), debtCents: Number(r.debt_cents),
       orderCount: Number(r.order_count), walletBalance: money(Math.max(0, Number(r.wallet_balance_cents || 0))),
     }]));
-    const dutyStudents = await computeDuty(ctx.db, ctx.classId, date);
-    const totals = await walletTotals(ctx.db, ctx.classId);
     return { ...summary, ...totals, unpaidDebtors: [...debtMap.values()].sort((a, b) => String(a.seatNo).localeCompare(String(b.seatNo))), dutyStudents };
   },
   async adminGetDaySummary(data, ctx) {
@@ -1013,23 +1016,31 @@ export const adminActions = {
     ]);
     const holidaySet = new Set(holidays.map((h) => h.holiday_date));
     const itemRows = rows.map((m) => ({ itemId: m.id, storeId: m.store_id, storeName: m.store_name, storeIsActive: Boolean(m.store_is_active), name: m.name, dish: m.dish || '', price: money(m.price_cents), menuDate: m.menu_date, isActive: Boolean(m.is_active), options: JSON.parse(m.options_json || '[]') }));
-    const sessionRows = [];
-    for (const sess of sessions) {
-      const menuCount = await menuCountFor(ctx.db, ctx.classId, sess.store_id, sess.order_date);
-      const stats = await sessionOrderStats(ctx.db, sess.id);
-      sessionRows.push({
+    // 聚合查詢取代逐場次 N+1（原每場次 2 次循序查詢，正式環境實測 3.1 秒）
+    const [menuCounts, orderCounts] = await Promise.all([
+      qAll(ctx.db, `SELECT store_id, menu_date, COUNT(*) AS c FROM menu_items
+        WHERE class_id = ? AND is_deleted = 0 AND is_active = 1
+          AND (menu_date = '1970-01-01' OR (menu_date >= ? AND menu_date < ?))
+        GROUP BY store_id, menu_date`, [ctx.classId, month + '-01', nextMonth + '-01']),
+      qAll(ctx.db, `SELECT o.session_id, COUNT(*) AS c FROM orders o
+        JOIN sessions s ON s.id = o.session_id
+        WHERE s.class_id = ? AND s.order_date >= ? AND s.order_date < ? AND s.is_deleted = 0 AND o.is_deleted = 0
+        GROUP BY o.session_id`, [ctx.classId, month + '-01', nextMonth + '-01']),
+    ]);
+    const menuCountMap = new Map();
+    for (const r of menuCounts) menuCountMap.set(`${r.store_id}|${r.menu_date}`, Number(r.c || 0));
+    const orderCountMap = new Map(orderCounts.map((r) => [r.session_id, Number(r.c || 0)]));
+    const sessionRows = sessions.map((sess) => {
+      const menuCount = (menuCountMap.get(`${sess.store_id}|1970-01-01`) || 0) + (menuCountMap.get(`${sess.store_id}|${sess.order_date}`) || 0);
+      return {
         sessionId: sess.id, storeId: sess.store_id, storeName: sess.store_name, orderDate: sess.order_date,
         cutoffTime: sess.cutoff_iso, isOpen: Boolean(sess.is_open), isClosed: Boolean(sess.closed_at),
-        ...sessionStatus(sess, { menuCount, isHoliday: holidaySet.has(sess.order_date) }), orderCount: stats.orderCount,
-      });
-    }
-    const dates = [...new Set([...itemRows.map((x) => x.menuDate), ...sessionRows.map((x) => x.orderDate)])].sort();
-    const days = dates.map((date) => ({
-      date, weekday: weekdayName(date), isHoliday: holidaySet.has(date),
-      items: itemRows.filter((x) => x.menuDate === date),
-      sessions: sessionRows.filter((x) => x.orderDate === date),
-    }));
-    return { month, items: itemRows, sessions: sessionRows, days, holidayDates: [...holidaySet], emptySessionCount: sessionRows.filter((x) => !x.hasMenu).length };
+        ...sessionStatus(sess, { menuCount, isHoliday: holidaySet.has(sess.order_date) }),
+        orderCount: orderCountMap.get(sess.id) || 0,
+      };
+    });
+    // 不再回傳 days（與 items/sessions 重複一份，payload 三倍）；前端自行分組
+    return { month, items: itemRows, sessions: sessionRows, holidayDates: [...holidaySet], emptySessionCount: sessionRows.filter((x) => !x.hasMenu).length };
   },
   async adminDeleteDailyMenu(data, ctx) {
     const date = reqStr(data.date, 10);

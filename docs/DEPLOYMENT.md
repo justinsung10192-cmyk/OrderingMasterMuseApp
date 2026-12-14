@@ -283,3 +283,16 @@
   皆立即切頁，失敗有錯誤與重試。
 - 部署：GitHub 見 commit 紀錄（sw v17）；Worker 保留 plain_text vars、D1、VAPID secrets、
   Cron `0 * * * *`。iPhone 真機排程點擊與繳清確認彈窗仍待使用者實測。
+
+## 效能最佳化 P1/P2（2026-12-14，sw v18）
+
+- 正式環境量測（臨時 Admin、5 次中位數、含網路）：每日菜單 3124ms／132KB、
+  菜單目錄 332ms／424KB、總覽 514ms／17KB、bootstrap 240ms、排程 core 163ms。
+- P1：每日菜單逐場次 N+1（每場次 2 次循序查詢）改 2 次聚合查詢，且不再重複回傳
+  `days`（items/sessions/days 三份重複），前端自行分組；菜單目錄查詢並行＋payload
+  精簡（移除逐筆常數欄位）；總覽 summary／欠費／值日／總餘額與當日彙總內部查詢並行。
+- P2：菜單全部展開先渲染 300 品項、「顯示更多」分段載入（原一次渲染全部 2036 品項 DOM）；
+  年度報告全班快照列快取 10 分鐘（bootstrap 不再每次掃全部快照 JSON）；
+  toast 加 `pointer-events:none` 不擋點擊。
+- 本機測試：validate 171/171、security 46/46、靜態測試 PASS。
+- 部署與改善後量測見 GitHub commit 與回報；iPhone 真機仍待使用者實測。

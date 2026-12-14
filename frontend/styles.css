@@ -103,7 +103,7 @@ input[type=checkbox]{width:24px;height:24px;accent-color:var(--accent);flex:none
 
 /* Toast */
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--nav-h) + 26px + env(safe-area-inset-bottom,0px));
- background:#17211b;color:#fff;padding:14px 22px;border-radius:999px;font-size:15px;z-index:120;max-width:92vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.3)}
+ background:#17211b;color:#fff;padding:14px 22px;border-radius:999px;font-size:15px;z-index:120;pointer-events:none;max-width:92vw;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.3)}
 
 /* Tables scroll in own container */
 table.tbl{display:block;width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border-collapse:collapse;font-size:14.5px}

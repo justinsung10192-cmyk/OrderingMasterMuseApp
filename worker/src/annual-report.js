@@ -153,14 +153,19 @@ export function topFive(entries) {
 }
 
 // 快照版完整報告：本人 stats（含 ranks）+ 排行榜（由同年度全部快照即時彙總，只回 Top 5 座號/姓名/數值）
+// 快照為靜態資料：全班快照列快取 10 分鐘，避免每次 bootstrap 都掃全部快照 JSON
+const annualRowsCache = new Map();
 export async function loadAnnualReportFull(db, classId, userId, year = null) {
   const snap = await loadAnnualReportSnapshot(db, classId, userId, year);
   if (!snap) return null;
   let leaderboard = null;
   try {
-    const rows = await qAll(db, `SELECT r.user_id, r.stats_json, u.seat_no, u.student_name
+    const cacheKey = `${classId}|${snap.year}`;
+    const cached = annualRowsCache.get(cacheKey);
+    const rows = cached && cached.expires > Date.now() ? cached.rows : await qAll(db, `SELECT r.user_id, r.stats_json, u.seat_no, u.student_name
       FROM user_annual_reports r JOIN users u ON u.id = r.user_id
       WHERE r.class_id = ? AND r.year = ?`, [classId, snap.year]);
+    if (!cached || cached.expires <= Date.now()) annualRowsCache.set(cacheKey, { rows, expires: Date.now() + 600000 });
     const entries = rows.map((r) => {
       let st = {}; try { st = JSON.parse(r.stats_json); } catch { st = {}; }
       return { seatNo: r.seat_no, name: r.student_name, isMe: r.user_id === userId, stats: st };

@@ -1305,7 +1305,7 @@ function renderAdmin() {
     const q = (state.menuSearch || '').trim().toLowerCase();
     const itemMatch = (m) => !q || [m.name, m.dish, ...(m.options || []).map((o) => o.name)].some((x) => String(x || '').toLowerCase().includes(q));
     let matchStores = 0, matchItems = 0, rendered = 0;
-    const CAP = q ? 300 : Infinity;
+    const CAP = q ? 300 : (state.menuRenderCap || 300);
     const storeBlocks = visibleStores.map((st) => {
       const all = byStore.get(st.storeId) || [];
       const inactive = all.filter((m) => !m.isActive).length;
@@ -1324,7 +1324,7 @@ function renderAdmin() {
             <button class="btn secondary" data-action="edit-item" data-id="${esc(m.itemId)}" data-store="${esc(st.storeId)}">編輯</button>
             <button class="btn secondary" data-action="toggle-item" data-id="${esc(m.itemId)}" data-on="${m.isActive ? 0 : 1}">${m.isActive ? '停售' : '恢復'}</button>
             <button class="btn danger" data-action="del-item" data-id="${esc(m.itemId)}">刪除</button></div></div>`).join('') || '<p class="muted">尚無品項。</p>'}
-          ${shown.length > slice.length ? `<p class="muted">此店還有 ${esc(shown.length - slice.length)} 個符合品項未顯示，請縮小搜尋關鍵字。</p>` : ''}
+          ${shown.length > slice.length ? `<p class="muted">此店還有 ${esc(shown.length - slice.length)} 個品項未顯示${q ? '，請縮小搜尋關鍵字' : '，點下方「顯示更多品項」繼續載入'}。</p>` : ''}
           <div class="row menu-add-row"><input class="field" id="ni-name-${esc(st.storeId)}" placeholder="品項名"><input class="field" id="ni-price-${esc(st.storeId)}" placeholder="價格" inputmode="numeric"><button class="btn" data-action="add-item" data-store="${esc(st.storeId)}">新增品項</button></div>
           <div class="row"><button class="btn secondary" data-action="batch-add-items" data-store="${esc(st.storeId)}">批次新增品項</button>
           <button class="btn secondary" data-action="batch-price" data-store="${esc(st.storeId)}">批次調價</button>
@@ -1349,6 +1349,7 @@ function renderAdmin() {
       <p class="muted">共 ${esc(visibleStores.length)} 家店、${esc(items.length)} 個一般品項。點店名展開或收合；搜尋與展開／收合固定在上方。</p>
       <p class="muted" aria-live="polite">${q ? `符合 ${esc(matchStores)} 家店、${esc(matchItems)} 個品項${matchItems > 300 ? '（先顯示 300 個，請縮小關鍵字）' : ''}` : ''}</p>
       <div class="row scroll-anchor" id="new-store-row"><input id="new-store" class="field" placeholder="新店家名稱" style="flex:1"><button class="btn" data-action="add-store">新增店家</button></div>
+      ${!q && items.length > rendered ? `<div class="row" style="margin:10px 0"><button class="btn secondary" data-action="menu-show-more">顯示更多品項（已顯示 ${esc(rendered)} / ${esc(items.length)}）</button></div>` : ''}
       ${q && !matchStores ? `<div class="empty-state"><h3>找不到符合「${esc(state.menuSearch.trim())}」的店家或品項</h3><p class="muted">換個關鍵字，或清除搜尋看全部菜單。</p><button class="btn" data-action="menu-clear-search">清除搜尋</button></div>` : storeBlocks}
       </div>`;
   } else if (t === 'users' && state.admin.users) {
@@ -1408,7 +1409,12 @@ function renderAdmin() {
         ${l.status === 'Pending' ? `<button class="btn" data-action="leave-ok" data-id="${esc(l.id)}">批准</button> <button class="btn danger" data-action="leave-no" data-id="${esc(l.id)}">拒絕</button>` : ''}</p>`).join('') || '<p class="muted">沒有請假申請。</p>'}</div>`;
   } else if (t === 'daily' && state.admin.daily) {
     const daily = state.admin.daily;
-    const days = daily.days || [];
+    // 後端不再重複回傳 days，前端由 items/sessions 分組
+    const dayMap = new Map();
+    for (const m of daily.items || []) { if (!dayMap.has(m.menuDate)) dayMap.set(m.menuDate, { date: m.menuDate, items: [], sessions: [] }); dayMap.get(m.menuDate).items.push(m); }
+    for (const x of daily.sessions || []) { if (!dayMap.has(x.orderDate)) dayMap.set(x.orderDate, { date: x.orderDate, items: [], sessions: [] }); dayMap.get(x.orderDate).sessions.push(x); }
+    const holidaySet = new Set(daily.holidayDates || []);
+    const days = [...dayMap.values()].sort((x, y) => x.date.localeCompare(y.date)).map((d) => ({ ...d, weekday: weekdayName(d.date), isHoliday: holidaySet.has(d.date) }));
     const stores = (state.admin.catalog?.stores || []).filter((x) => !x.isDeleted);
     body = `<div class="sticky-toolbar admin-toolbar" aria-label="每日菜單常用操作">
         <input id="daily-month" type="month" class="field toolbar-month" value="${esc(daily.month || '')}" aria-label="每日菜單月份">
@@ -1695,7 +1701,8 @@ document.addEventListener('click', async (e) => {
       else { state.menuOpen.has(sid) ? state.menuOpen.delete(sid) : state.menuOpen.add(sid); }
       render();
     }
-    else if (a === 'menu-expand-all') {
+    else if (a === 'menu-show-more') { state.menuRenderCap = (state.menuRenderCap || 300) + 300; render(); }
+    else if (a === 'menu-expand-all') { state.menuRenderCap = 300;
       const ids = (state.admin.catalog?.stores || []).filter((x) => !x.isDeleted).map((x) => x.storeId);
       if ((state.menuSearch || '').trim()) state.menuSearchClosed.clear(); else state.menuOpen = new Set(ids);
       render();
@@ -1730,7 +1737,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'debt-del') { if (!confirm('確定刪除這筆欠費？')) return; await api('debtDelete', { id: act.dataset.id }); toast('已刪除。'); state.debts = await api('debtList').catch(() => state.debts); render(); }
     else if (a === 'del-daily-item') { if (!confirm('確定刪除這筆每日菜單品項？')) return; await api('adminDeleteDailyMenuItem', { itemId: act.dataset.id }); toast('已刪除。'); await loadAdminTab('daily'); render(); }
     else if (a === 'daily-month-go') { state.admin.dailyMonth = $('#daily-month').value || undefined; await loadAdminTab('daily'); render(); }
-    else if (a === 'del-daily-day') { const day = (state.admin.daily?.days || []).find((x) => x.date === act.dataset.date); if (!confirm(`確定刪除 ${act.dataset.date} 整日每日菜單？將刪除 ${day?.items?.length || 0} 個品項，並刪除對應場次、退款既有訂單。`)) return; const r = await api('adminDeleteDailyMenu', { date: act.dataset.date }); toast(`已刪除 ${r.deletedItems} 個品項、${r.deletedSessions} 場，退款 ${r.refundedOrders} 筆。`); await loadAdminTab('daily'); render(); }
+    else if (a === 'del-daily-day') { const dayItems = (state.admin.daily?.items || []).filter((x) => x.menuDate === act.dataset.date); if (!confirm(`確定刪除 ${act.dataset.date} 整日每日菜單？將刪除 ${dayItems.length} 個品項，並刪除對應場次、退款既有訂單。`)) return; const r = await api('adminDeleteDailyMenu', { date: act.dataset.date }); toast(`已刪除 ${r.deletedItems} 個品項、${r.deletedSessions} 場，退款 ${r.refundedOrders} 筆。`); await loadAdminTab('daily'); render(); }
     else if (a === 'clear-daily') { if (!confirm(`確定清除 ${state.admin.daily?.month || ''} 整月每日菜單？只會刪除有每日品項的日期／店家對應場次並退款，其他店家場次不受影響。`)) return; const r = await api('adminClearDailyMenus', { month: state.admin.daily?.month || taipeiToday().slice(0, 7) }); toast(`已清除 ${r.deletedItems} 個品項、${r.deletedSessions} 場，退款 ${r.refundedOrders} 筆。`); await loadAdminTab('daily'); render(); }
     else if (a === 'activity-more') { const cur = state.admin.activity?.logs || []; const more = await api('adminGetActivityLog', { limit: 50, offset: cur.length }); if (!(more.logs || []).length) { toast('沒有更多紀錄。'); return; } state.admin.activity = { logs: [...cur, ...more.logs] }; render(); }
     else if (a === 'export-activity') {
