@@ -56,6 +56,36 @@ async function resolveUserBySeat(db, classId, raw) {
   throw appError('NOT_FOUND', '找不到此座號／學號的同學。');
 }
 
+// 一鍵繳清某學生全部欠費的預覽：以後端查到的全部未繳訂單為準（不靠前端傳 orderIds，
+// 避免顯示上限漏單）。錢包先抵、現金補齊，算法與 settleCash 一致。
+async function loadSettleAllPreview(db, classId, userId) {
+  const target = await qOne(db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [userId, classId]);
+  if (!target) throw appError('NOT_FOUND', '找不到使用者。');
+  const unpaid = await qAll(db, `SELECT id, total_cents, prior_paid_cents FROM orders
+    WHERE class_id = ? AND user_id = ? AND is_deleted = 0
+    AND payment_status IN ('UnpaidCash','PartiallyPaid')
+    ORDER BY created_at ASC, id ASC`, [classId, target.id]);
+  let outstandingCents = 0;
+  const orderIds = [];
+  for (const o of unpaid) {
+    const outstanding = Math.max(0, Number(o.total_cents || 0) - Number(o.prior_paid_cents || 0));
+    if (outstanding <= 0) continue;
+    outstandingCents += outstanding;
+    orderIds.push(o.id);
+  }
+  const walletBalanceCents = Math.max(0, Number(target.wallet_balance_cents || 0));
+  const walletUsedCents = Math.min(walletBalanceCents, outstandingCents);
+  return {
+    student: { id: target.id, name: target.student_name, studentNo: target.student_no, seatNo: target.seat_no },
+    unpaidOrders: orderIds.length,
+    outstandingCents, outstandingAmount: money(outstandingCents),
+    walletBalanceCents, walletBalance: money(walletBalanceCents),
+    walletUsedCents, walletUsedAmount: money(walletUsedCents),
+    cashDueCents: outstandingCents - walletUsedCents, cashDueAmount: money(outstandingCents - walletUsedCents),
+    orderIds,
+  };
+}
+
 async function loadSettleWeekPreview(db, classId, rawWeekLabel) {
   const weekLabel = reqStr(rawWeekLabel, 12);
   const dates = weekDates(weekLabel);
@@ -424,6 +454,42 @@ export const coreActions = {
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleCash', 'user', target.id, { settledCents });
     return { ok: true, settled: money(settledCents), walletUsed: money(walletUsedCents) };
   },
+  async adminPreviewSettleAll(data, ctx) {
+    const { orderIds, ...preview } = await loadSettleAllPreview(ctx.db, ctx.classId, reqId(data.userId));
+    return { ok: true, ...preview };
+  },
+  async adminSettleAll(data, ctx) {
+    const preview = await loadSettleAllPreview(ctx.db, ctx.classId, reqId(data.userId));
+    if (!preview.unpaidOrders) throw appError('NOT_FOUND', '這位同學目前沒有待繳費用。');
+    // 防誤按：必須先預覽並明確確認，且預覽後筆數/金額/錢包餘額不可已變動，
+    // 否則實際收的現金會與確認畫面不符，要求重新預覽。
+    if (data.confirm !== true
+      || Number(data.expectedOrders) !== preview.unpaidOrders
+      || Number(data.expectedCents) !== preview.outstandingCents
+      || Number(data.expectedWalletCents) !== preview.walletBalanceCents) {
+      throw appError('SETTLE_ALL_CONFIRM_REQUIRED', '待繳筆數、金額或錢包餘額已變動，請重新確認後再繳清。', 409);
+    }
+    let settledCents = 0, walletUsedCents = 0, walletBalanceCents = preview.walletBalanceCents;
+    for (let i = 0; i < preview.orderIds.length; i += 25) {
+      const r = await withConflictRetry(() => settleCash(ctx.db, { classId: ctx.classId, userId: preview.student.id, orderIds: preview.orderIds.slice(i, i + 25) }));
+      settledCents += r.settledCents; walletUsedCents += r.walletUsedCents; walletBalanceCents = r.walletBalanceCents;
+    }
+    // 結清期間若有新訂單進來，不會被默默多收；回報剩餘欠費讓管理員重新確認。
+    const after = await loadSettleAllPreview(ctx.db, ctx.classId, preview.student.id);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSettleAll', 'user', preview.student.id, {
+      settledCents, settledOrders: preview.unpaidOrders, walletUsedCents,
+      cashCollectedCents: settledCents - walletUsedCents, remainingDebtCents: after.outstandingCents,
+    });
+    return {
+      ok: true, settledOrders: preview.unpaidOrders,
+      settled: money(settledCents), settledCents,
+      walletUsed: money(walletUsedCents), walletUsedCents,
+      cashCollected: money(settledCents - walletUsedCents), cashCollectedCents: settledCents - walletUsedCents,
+      walletBalance: money(walletBalanceCents),
+      remainingDebt: money(after.outstandingCents), remainingDebtCents: after.outstandingCents,
+      remainingOrders: after.unpaidOrders,
+    };
+  },
   async adminPreviewSettleWeek(data, ctx) {
     const { unpaid, ...preview } = await loadSettleWeekPreview(ctx.db, ctx.classId, data.weekLabel);
     return { ok: true, ...preview };
@@ -756,6 +822,8 @@ export async function resolveContext(db, classId, userId) {
   }
   return {
     student: { id: student.id, name: student.student_name, studentNo: student.student_no, seatNo: student.seat_no },
-    walletBalance: money(student.wallet_balance_cents), totalDebt: money(Number(debtAgg?.debt || 0)), todayOrders, unpaidOrders,
+    walletBalance: money(student.wallet_balance_cents), walletBalanceCents: Math.max(0, Number(student.wallet_balance_cents || 0)),
+    totalDebt: money(Number(debtAgg?.debt || 0)), totalDebtCents: Number(debtAgg?.debt || 0),
+    unpaidOrderCount: unpaidOrders.length, todayOrders, unpaidOrders,
   };
 }

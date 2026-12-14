@@ -8,6 +8,8 @@
 // 只動本地 D1，不碰正式資料、不推 GitHub、不部署。
 import { execSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const BASE = process.env.API_BASE || 'http://localhost:8787';
 const DEFAULT_HASH = 'ebcc41fc7a43d42d6b6b61b1817574e0ec01880db44ae9a58c926b883d03e537';
@@ -78,8 +80,9 @@ DELETE FROM calendar_events WHERE class_id='demo' AND title LIKE 'T-%';
 DELETE FROM leave_requests WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
 DELETE FROM custom_debts WHERE class_id='demo' AND (creditor_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05')) OR debtor_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05')));
 `;
-  writeFileSync('/tmp/ordering-validate-reset.sql', sql);
-  execSync('npx wrangler d1 execute ordering-master-db --local --file /tmp/ordering-validate-reset.sql', { stdio: 'pipe' });
+  const resetFile = join(tmpdir(), 'ordering-validate-reset.sql');
+  writeFileSync(resetFile, sql);
+  execSync(`npx wrangler d1 execute ordering-master-db --local --file ${resetFile}`, { stdio: 'pipe' });
 }
 
 async function main() {
@@ -177,6 +180,44 @@ async function main() {
   const settled = await must('adminSettleCash', { userId: u01.id, orderIds: [order4.orderId] }, adminToken, '管理員現金結清新單');
   check('結清金額 $35', Math.abs((settled?.settled || 0) - 35) < 0.01, JSON.stringify(settled));
 
+  console.log('-- 一鍵繳清全部費用 --');
+  const itemC = await must('adminSaveMenuItem', { storeId: storeC.storeId, name: '測試便當', price: 50 }, adminToken, '店 C 新增品項 $50');
+  const sessC = await must('adminSaveSession', { storeId: storeC.storeId, orderDate: today, cutoffTime: '23:59' }, adminToken, '新增店 C 今日場次');
+  const sessB2 = await must('adminSaveSession', { storeId: storeB.storeId, orderDate: today, cutoffTime: '23:59', allowDuplicate: true }, adminToken, '新增店 B 第二場次');
+  await must('adminPublishWeek', { weekLabel }, adminToken, '公布本週（含繳清測試場次）');
+  await must('adminTopUp', { userId: u01.id, amount: 20 }, adminToken, '繳清測試：01 儲值 $20');
+  const orderSA1 = await must('placeOrder', { sessionId: sessC.sessionId, selections: [{ itemId: itemC.itemId, quantity: 1, optionIndexes: [] }] }, stu01, '繳清測試下單 $50（錢包抵 $20，欠 $30）');
+  check('繳清測試單1部分繳費', orderSA1?.paymentStatus === 'PartiallyPaid', JSON.stringify(orderSA1));
+  const orderSA2 = await must('placeOrder', { sessionId: sessB2.sessionId, selections: [{ itemId: itemB.itemId, quantity: 1, optionIndexes: [] }] }, stu01, '繳清測試下單 $60（全欠）');
+  // 部分繳費一筆：欠款變 $30 + ($60-$20) = $70
+  await must('adminPartialPay', { userId: u01.id, orderId: orderSA2.orderId, amount: 20 }, adminToken, '繳清測試：單2部分繳費 $20');
+  await must('adminManualBalance', { userId: u01.id, amount: 15 }, adminToken, '繳清測試：錢包手動加 $15（不抵欠）');
+  const saPreview = await must('adminPreviewSettleAll', { userId: u01.id }, adminToken, '繳清全部預覽');
+  check('預覽 2 筆欠 $70、錢包抵 $15、應收現金 $55', saPreview?.unpaidOrders === 2 && saPreview?.outstandingCents === 7000 && saPreview?.walletUsedCents === 1500 && saPreview?.cashDueCents === 5500, JSON.stringify(saPreview));
+  await mustFail('adminPreviewSettleAll', { userId: u01.id }, stu01, '學生不可預覽繳清全部', 'FORBIDDEN');
+  await mustFail('adminSettleAll', { userId: u01.id }, adminToken, '繳清全部未確認被拒', 'SETTLE_ALL_CONFIRM_REQUIRED');
+  await mustFail('adminSettleAll', { userId: u01.id, confirm: true, expectedOrders: saPreview.unpaidOrders, expectedCents: saPreview.outstandingCents + 100, expectedWalletCents: saPreview.walletBalanceCents }, adminToken, '繳清全部金額變動被拒', 'SETTLE_ALL_CONFIRM_REQUIRED');
+  await mustFail('adminSettleAll', { userId: u01.id, confirm: true, expectedOrders: saPreview.unpaidOrders, expectedCents: saPreview.outstandingCents, expectedWalletCents: saPreview.walletBalanceCents + 100 }, adminToken, '繳清全部錢包變動被拒', 'SETTLE_ALL_CONFIRM_REQUIRED');
+  await mustFail('adminSettleAll', { userId: u01.id, confirm: true, expectedOrders: saPreview.unpaidOrders, expectedCents: saPreview.outstandingCents, expectedWalletCents: saPreview.walletBalanceCents }, stu01, '學生不可繳清全部', 'FORBIDDEN');
+  const saDone = await must('adminSettleAll', { userId: u01.id, confirm: true, expectedOrders: saPreview.unpaidOrders, expectedCents: saPreview.outstandingCents, expectedWalletCents: saPreview.walletBalanceCents }, adminToken, '一鍵繳清全部費用');
+  check('繳清 2 筆 $70（錢包抵 $15、收現金 $55、剩餘欠費 0）', saDone?.settledOrders === 2 && saDone?.settledCents === 7000 && saDone?.walletUsedCents === 1500 && saDone?.cashCollectedCents === 5500 && saDone?.remainingDebtCents === 0, JSON.stringify(saDone));
+  const saResolved = await must('adminResolveSeat', { seatNo: '01' }, adminToken, '繳清後核銷查詢');
+  check('繳清後總欠費 0、錢包 0', saResolved?.totalDebtCents === 0 && saResolved?.walletBalanceCents === 0, JSON.stringify({ d: saResolved?.totalDebt, w: saResolved?.walletBalance }));
+  const saPreview0 = await must('adminPreviewSettleAll', { userId: u01.id }, adminToken, '無欠費預覽');
+  check('無欠費預覽 0 筆 $0', saPreview0?.unpaidOrders === 0 && saPreview0?.outstandingCents === 0);
+  await mustFail('adminSettleAll', { userId: u01.id, confirm: true, expectedOrders: 0, expectedCents: 0, expectedWalletCents: 0 }, adminToken, '無欠費繳清被拒', 'NOT_FOUND');
+  // 錢包足夠全抵：02 下單 $60、錢包手動加 $80 → 應收現金 $0，結清後錢包剩 $20 再手動扣回 0（不影響後續總餘額測試）
+  const u02pre = (await must('adminListUsers', {}, adminToken, '繳清測試列帳號')).users.find((u) => u.studentNo === '02');
+  await must('placeOrder', { sessionId: sessB2.sessionId, selections: [{ itemId: itemB.itemId, quantity: 1, optionIndexes: [] }] }, stu02, '繳清測試：02 下單 $60');
+  await must('adminManualBalance', { userId: u02pre.id, amount: 80 }, adminToken, '繳清測試：02 錢包加 $80');
+  const sa2Preview = await must('adminPreviewSettleAll', { userId: u02pre.id }, adminToken, '錢包足夠預覽');
+  check('錢包足夠：應收現金 $0', sa2Preview?.outstandingCents === 6000 && sa2Preview?.walletUsedCents === 6000 && sa2Preview?.cashDueCents === 0, JSON.stringify(sa2Preview));
+  const sa2Done = await must('adminSettleAll', { userId: u02pre.id, confirm: true, expectedOrders: sa2Preview.unpaidOrders, expectedCents: sa2Preview.outstandingCents, expectedWalletCents: sa2Preview.walletBalanceCents }, adminToken, '錢包全抵繳清');
+  check('錢包全抵：收現金 $0、錢包剩 $20', sa2Done?.cashCollectedCents === 0 && Math.abs((sa2Done?.walletBalance || 0) - 20) < 0.01, JSON.stringify(sa2Done));
+  await must('adminManualBalance', { userId: u02pre.id, amount: -20 }, adminToken, '繳清測試：02 錢包扣回 $0');
+  const saAudit = await must('adminGetActivityLog', { limit: 20 }, adminToken, '繳清全部 audit 查詢');
+  check('audit 含繳清全部費用紀錄', (saAudit?.logs || []).some((l) => l.action === 'adminSettleAll' && l.actionLabel === '繳清全部費用'));
+
   console.log('-- 投票 --');
   await must('castVote', { storeId: storeA.storeId }, stu01, '投票給店 A');
   await must('castVote', { storeId: storeB.storeId }, stu01, '投票給店 B');
@@ -224,8 +265,8 @@ async function main() {
   check('每月加總 = 年度總額', (rep01?.stats?.monthly || []).reduce((x, m) => x + m.totalCents, 0) === rep01?.stats?.totalCents);
   const repSpoof = await must('getAnnualReport', { userId: u02.id }, stu01, '傳入他人 userId 仍只回本人報告');
   check('不可藉 userId 取得他人詳細報告', repSpoof?.stats?.orderCount === rep01?.stats?.orderCount && repSpoof?.stats?.totalCents === rep01?.stats?.totalCents);
-  const rep02 = await must('getAnnualReport', {}, stu02, '學生 02 年度報告（0 訂單）');
-  check('0 訂單報告與名次正確', rep02?.stats?.orderCount === 0 && rep02?.stats?.ranks?.orderCount?.rank > rep01?.stats?.ranks?.orderCount?.rank, JSON.stringify(rep02?.stats?.ranks));
+  const rep02 = await must('getAnnualReport', {}, stu02, '學生 02 年度報告');
+  check('02 報告含訂單統計與名次', (rep02?.stats?.orderCount || 0) >= 1 && rep02?.stats?.ranks?.orderCount?.rank >= 1, JSON.stringify(rep02?.stats?.ranks));
   check('排行榜 Top5 只含座號/姓名/數值', (rep01?.leaderboard?.orderCountTop5 || []).length >= 1 && (rep01?.leaderboard?.orderCountTop5 || []).length <= 5 && rep01.leaderboard.orderCountTop5.every((e) => e.seatNo && e.name && typeof e.value === 'number' && !('walletBalance' in e)));
   await mustFail('getAnnualReport', { year: 1800 }, stu01, '年度範圍外被拒');
   const boot01 = await must('getBootstrap', {}, stu01, 'bootstrap 附公布欄資料');

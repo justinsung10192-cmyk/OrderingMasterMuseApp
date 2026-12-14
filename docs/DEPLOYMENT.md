@@ -254,3 +254,32 @@
   （plain_text vars、D1、VAPID secrets、Cron `0 * * * *` 保留並驗證）；
   Pages 線上 sw v16、app.js 含品項整理，health／CORS／未登入拒絕驗證通過。
   iPhone 真機渲染與複製手感仍待使用者實測。
+
+## 排程點擊無反應修復＋一鍵繳清全部費用（2026-12-14，sw v17）
+
+- **排程根因**：前端 `app.js` 排程骨架／完整畫面呼叫 `weekdayName(d)`，但前端從未定義
+  （只有後端 `worker/src/lib.js` 有）；點「排程」時 render 同步拋 `ReferenceError`，
+  handler 又無 try/catch，`loadAdminTab` 永遠沒跑到，畫面完全沒反應（jsdom 以線上
+  v16 app.js 重現：`ReferenceError: weekdayName is not defined`）。
+- 修復：前端補 `weekdayName`；`render()` 加例外保護（顯示錯誤卡＋重新載入，保留分頁導覽，
+  不再假裝沒反應）；排程 core/extras 失敗顯示明確錯誤與「重新載入排程」重試按鈕，
+  不再無限骨架；排程 API 逾時由 30 秒縮短為 12 秒後走錯誤／重試路徑；
+  投票／錢包／行事曆／總覽／設定／每日菜單的獨立查詢改並行載入。
+- 防回歸：`test-global-static.mjs` 新增未定義函式呼叫掃描與排程重試／繳清按鈕斷言。
+- **一鍵繳清全部費用**（Admin 限定）：核銷學生卡片醒目大按鈕「繳清全部費用 $X」
+  （無欠費顯示已繳清停用鈕）；總覽未繳清名單每人「繳清全部 $X」按鈕（名單不再截斷 20 人，
+  顯示錢包餘額）。按下先向後端預覽：座號／姓名、待繳筆數、總欠費、錢包餘額、
+  錢包抵扣、實際應收現金；確認後才執行。後端 `adminPreviewSettleAll`／`adminSettleAll`
+  以使用者為單位查全部未繳（UnpaidCash／PartiallyPaid），不靠前端 orderIds；
+  執行時以預覽的筆數／欠費分／錢包分綁定驗證，期間有新訂單或金額變動回
+  `SETTLE_ALL_CONFIRM_REQUIRED` 要求重新確認，不默默多收；結清沿用 settleCash
+  錢包先抵、現金補齊、交易紀錄與 audit（`adminSettleAll`／「繳清全部費用」），
+  執行中新增的欠費不收、回報剩餘欠費。學生錢包頁維持顯示總欠費、現金交管理員流程，
+  未改學生自助現金結清。
+- 本機測試：validate 171/171（含多筆未繳／部分繳費／錢包部分抵扣／錢包足夠全抵／
+  無欠費／金額與錢包變動被拒／非 Admin 被拒／audit）、security 46/46、exception 379/379、
+  test-global-static、test-session-settings、test-verify-order-detail、test-item-summary、
+  test-scroll-sticky-footer PASS；jsdom 點擊排程（正常／core 失敗／extras 失敗／core 慢）
+  皆立即切頁，失敗有錯誤與重試。
+- 部署：GitHub 見 commit 紀錄（sw v17）；Worker 保留 plain_text vars、D1、VAPID secrets、
+  Cron `0 * * * *`。iPhone 真機排程點擊與繳清確認彈窗仍待使用者實測。

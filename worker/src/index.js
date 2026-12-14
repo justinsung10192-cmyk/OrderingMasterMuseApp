@@ -23,7 +23,7 @@ const ADMIN = new Set([
   'adminCloseSession', 'adminReopenSession', 'adminDeleteSession', 'adminPublishWeek', 'adminSetHoliday', 'adminRemoveHoliday',
   'adminGetWeekSchedule', 'adminCatalog', 'adminSaveStore', 'adminDeleteStore', 'adminSaveMenuItem',
   'adminDeleteMenuItem', 'adminSetItemActive', 'adminBatchSaveMenuItems', 'adminBatchAdjustPrice',
-  'adminTopUp', 'adminSettleCash', 'adminPartialPay', 'adminPreviewSettleWeek', 'adminSettleWeek', 'adminManualBalance',
+  'adminTopUp', 'adminSettleCash', 'adminPreviewSettleAll', 'adminSettleAll', 'adminPartialPay', 'adminPreviewSettleWeek', 'adminSettleWeek', 'adminManualBalance',
   'adminResolveVerification', 'adminResolvePin', 'adminResolveSeat', 'adminConfirmPickup',
   'adminGetDashboard', 'adminGetDaySummary', 'adminGetActivityLog', 'adminListUsers', 'adminCreateUser',
   'adminSetUserDisabled', 'adminDeleteUser', 'adminResetPassword', 'adminSetRole', 'adminGetSettings',

@@ -613,14 +613,15 @@ export const adminActions = {
   async adminGetDashboard(data, ctx) {
     const date = isValidDateStr(data.date) ? data.date : taipeiDateString();
     const summary = await loadDaySummary(ctx.db, ctx.classId, date);
-    const debtRows = await qAll(ctx.db, `SELECT o.user_id, u.seat_no, u.student_no, u.student_name,
+    const debtRows = await qAll(ctx.db, `SELECT o.user_id, u.seat_no, u.student_no, u.student_name, u.wallet_balance_cents,
         SUM(MAX(0, o.total_cents - o.prior_paid_cents)) AS debt_cents, COUNT(*) AS order_count
       FROM orders o LEFT JOIN users u ON u.id = o.user_id
       WHERE o.class_id = ? AND o.is_deleted = 0 AND o.payment_status IN ('UnpaidCash','PartiallyPaid')
       GROUP BY o.user_id HAVING debt_cents > 0`, [ctx.classId]);
     const debtMap = new Map(debtRows.map((r) => [r.user_id, {
       userId: r.user_id, seatNo: r.seat_no || '', studentNo: r.student_no || '',
-      studentName: r.student_name || '已刪除帳號', debt: money(r.debt_cents), orderCount: Number(r.order_count),
+      studentName: r.student_name || '已刪除帳號', debt: money(r.debt_cents), debtCents: Number(r.debt_cents),
+      orderCount: Number(r.order_count), walletBalance: money(Math.max(0, Number(r.wallet_balance_cents || 0))),
     }]));
     const dutyStudents = await computeDuty(ctx.db, ctx.classId, date);
     const totals = await walletTotals(ctx.db, ctx.classId);
@@ -638,7 +639,7 @@ export const adminActions = {
     // 中文類型對照（其餘原樣回 action）
     const ACTION_LABELS = {
       adminTopUp: '儲值', placeOrder: '訂餐', updateOrder: '改單', deleteOrder: '取消訂單',
-      adminSettleCash: '現金結帳', adminConfirmPickup: '取餐標記', adminManualBalance: '手動調帳',
+      adminSettleCash: '現金結帳', adminSettleAll: '繳清全部費用', adminConfirmPickup: '取餐標記', adminManualBalance: '手動調帳',
       adminPartialPay: '部分繳費', refundOrder: '退款', adminCreateUser: '新增帳號',
       adminBroadcast: '廣播', adminPublishWeek: '公布場次週', adminSaveSession: '儲存場次', adminSetWeekCutoff: '整週改截止', adminUpdateSessionCutoff: '改場次截止', adminUpdateSessionDate: '搬移場次', adminCloseSession: '關閉場次', adminReopenSession: '重新開放場次', adminDeleteSession: '刪除場次', adminSetHoliday: '設定放假', adminRemoveHoliday: '取消放假', adminSaveRecurring: '固定店家設定', adminClearRecurring: '取消全部固定店家', adminDeleteDailyMenu: '刪除整日每日菜單', adminDeleteDailyMenuItem: '刪除每日菜單品項', adminClearDailyMenus: '清除整月每日菜單', adminImportMonthlyMenu: '匯入月菜單', adminImportVendorMenu: '匯入廠商菜單',
     };

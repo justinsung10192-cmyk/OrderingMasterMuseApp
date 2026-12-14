@@ -5,6 +5,8 @@
 // CORS、敏感資料外洩（密碼雜湊／AI 金鑰／備份）、外部攻擊者繞過登入／核銷／金流。
 import { execSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const BASE = process.env.API_BASE || 'http://localhost:8787';
 const DEFAULT_HASH = 'ebcc41fc7a43d42d6b6b61b1817574e0ec01880db44ae9a58c926b883d03e537';
@@ -61,8 +63,9 @@ DELETE FROM stores WHERE class_id='demo' AND id NOT IN ('seed-store-1','seed-sto
 DELETE FROM calendar_events WHERE class_id='demo' AND title LIKE 'S-%';
 DELETE FROM menu_recommendations WHERE class_id='demo' AND store_name LIKE 'S-%';
 `;
-  writeFileSync('/tmp/ordering-sec-reset.sql', sql);
-  execSync('npx wrangler d1 execute ordering-master-db --local --file /tmp/ordering-sec-reset.sql', { stdio: 'pipe' });
+  const resetFile = join(tmpdir(), 'ordering-sec-reset.sql');
+  writeFileSync(resetFile, sql);
+  execSync(`npx wrangler d1 execute ordering-master-db --local --file ${resetFile}`, { stdio: 'pipe' });
 }
 
 async function main() {

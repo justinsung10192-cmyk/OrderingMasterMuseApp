@@ -336,6 +336,14 @@ body.modal-open{overflow:hidden}
 .verify-balances b{font-size:24px}
 .verify-balances .has-debt{border-color:#f2b8b5;background:#fff7f6}
 .verify-balances .has-debt b{color:#b91c1c}
+.debtor-row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line)}
+.debtor-row:last-child{border-bottom:0}
+.debtor-row .btn{min-height:50px;white-space:nowrap}
+.settle-all-summary{display:grid;gap:8px;margin:14px 0}
+.settle-all-summary>div{display:flex;justify-content:space-between;gap:16px;padding:10px 12px;background:#fff;border:1px solid var(--line);border-radius:12px}
+.settle-all-summary span{color:var(--muted);font-weight:700}
+.settle-all-summary .cash-due{border-color:#f2b8b5;background:#fff7f6}
+.settle-all-summary .cash-due b{color:#b91c1c;font-size:20px}
 .verify-group{margin-top:18px}
 .verify-group>h3{font-size:18px;margin:0 0 10px}
 .order-card{border:1px solid var(--line);border-radius:18px;background:#fff;padding:15px;margin:0 0 12px;box-shadow:var(--shadow-sm);text-align:left}

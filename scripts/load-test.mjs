@@ -8,6 +8,8 @@
 // 全部在本機，不碰正式資料。
 import { execSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const BASE = process.env.API_BASE || 'http://localhost:8787';
 const DEFAULT_HASH = 'ebcc41fc7a43d42d6b6b61b1817574e0ec01880db44ae9a58c926b883d03e537';
@@ -57,8 +59,9 @@ DELETE FROM sessions WHERE class_id='demo' AND store_id NOT IN ('seed-store-1','
 DELETE FROM menu_items WHERE class_id='demo' AND store_id NOT IN ('seed-store-1','seed-store-2','seed-store-3');
 DELETE FROM stores WHERE class_id='demo' AND id NOT IN ('seed-store-1','seed-store-2','seed-store-3');
 `;
-  writeFileSync('/tmp/ordering-load-reset.sql', sql);
-  execSync('npx wrangler d1 execute ordering-master-db --local --file /tmp/ordering-load-reset.sql', { stdio: 'pipe' });
+  const resetFile = join(tmpdir(), 'ordering-load-reset.sql');
+  writeFileSync(resetFile, sql);
+  execSync(`npx wrangler d1 execute ordering-master-db --local --file ${resetFile}`, { stdio: 'pipe' });
 }
 
 async function main() {

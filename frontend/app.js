@@ -125,14 +125,14 @@ const state = {
   config: null, sessionDetail: null, selections: {}, note: '',
   wallet: null, votes: null, calendar: null, changelog: [],
   menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(), orderFilter: 'all', userSearch: '', scheduleOpenDates: new Set(), dailyOpenDates: new Set(),
-  admin: { dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0 },
+  admin: { dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0, scheduleError: '', scheduleExtrasError: '' },
   verify: null, scanner: null, qrTimer: null,
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
-async function api(action, data = {}) {
+async function api(action, data = {}, { timeoutMs = 30000 } = {}) {
   let res;
   try {
-    res = await fetch(API_BASE + '/api/gas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token: state.token }), signal: AbortSignal.timeout(30000) });
+    res = await fetch(API_BASE + '/api/gas', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, data, token: state.token }), signal: AbortSignal.timeout(timeoutMs) });
   } catch (e) {
     throw new Error(e?.name === 'TimeoutError' || e?.name === 'AbortError' ? '連線逾時，請檢查網路後再試。' : '無法連線到伺服器，請檢查網路後再試。');
   }
@@ -285,11 +285,11 @@ async function navigate(view) {
   state.view = view;
   render({ scroll: 'top' });
   const loadErr = (e) => { toast(`載入失敗：${e.message}（可切換分頁或按重新整理重試）`); return null; };
-  if (view === 'vote') { if (!state.votes) state.votes = await api('getVotes').catch(loadErr); state.myRecos = await api('listRecommendations').catch(() => ({ recommendations: [] })); }
-  if (view === 'wallet') { if (!state.wallet) state.wallet = await api('getWalletHistory').catch(loadErr); state.debts = await api('debtList').catch(() => ({ debts: [] })); }
-  if (view === 'calendar') { state.calMonth = state.calMonth || taipeiToday().slice(0, 7); state.calendar = await api('calendarList', { month: state.calMonth }).catch(loadErr); state.myLeaves = await api('listLeave').catch(() => ({ leaves: [] })); }
+  if (view === 'vote') { const [votes, recos] = await Promise.all([state.votes ? Promise.resolve(state.votes) : api('getVotes').catch(loadErr), api('listRecommendations').catch(() => ({ recommendations: [] }))]); state.votes = votes; state.myRecos = recos; }
+  if (view === 'wallet') { const [wallet, debts] = await Promise.all([state.wallet ? Promise.resolve(state.wallet) : api('getWalletHistory').catch(loadErr), api('debtList').catch(() => ({ debts: [] }))]); state.wallet = wallet; state.debts = debts; }
+  if (view === 'calendar') { state.calMonth = state.calMonth || taipeiToday().slice(0, 7); const [calendar, leaves] = await Promise.all([api('calendarList', { month: state.calMonth }).catch(loadErr), api('listLeave').catch(() => ({ leaves: [] }))]); state.calendar = calendar; state.myLeaves = leaves; }
   if (view === 'settings') { await refreshPushState(); if (!state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || []; }
-  if (view === 'admin') await loadAdminTab(state.adminTab);
+  if (view === 'admin') await loadAdminTab(state.adminTab, { progressive: state.adminTab === 'schedule' });
   render();
 }
 function render({ scroll = 'preserve' } = {}) {
@@ -297,12 +297,24 @@ function render({ scroll = 'preserve' } = {}) {
   if (state.cdTimer) { clearInterval(state.cdTimer); state.cdTimer = null; }
   if (!state.user) { renderLogin(); return; }
   let body = '';
-  if (state.view === 'order') body = renderOrder();
-  else if (state.view === 'vote') body = renderVote();
-  else if (state.view === 'wallet') body = renderWallet();
-  else if (state.view === 'calendar') body = renderCalendar();
-  else if (state.view === 'settings') body = renderSettings();
-  else if (state.view === 'admin') body = renderAdmin();
+  try {
+    if (state.view === 'order') body = renderOrder();
+    else if (state.view === 'vote') body = renderVote();
+    else if (state.view === 'wallet') body = renderWallet();
+    else if (state.view === 'calendar') body = renderCalendar();
+    else if (state.view === 'settings') body = renderSettings();
+    else if (state.view === 'admin') body = renderAdmin();
+  } catch (e) {
+    // render 例外不可讓點擊看起來完全沒反應：顯示錯誤與重試入口，保留分頁導覽。
+    console.error(e);
+    body = `<div class="card"><h2>畫面載入失敗</h2><p class="muted">${esc(e.message || '發生未預期錯誤。')}</p>
+      <button class="btn block" data-action="refresh">重新載入</button>
+      <button class="btn secondary block" data-action="reload-page" style="margin-top:8px">重新整理頁面</button></div>`;
+    if (state.view === 'admin') {
+      const tabs = [['dashboard', '總覽'], ['schedule', '排程'], ['menu', '菜單'], ['daily', '每日菜單'], ['users', '帳號'], ['verify', '核銷'], ['leave', '請假'], ['reco', '推薦'], ['treat', '請客'], ['activity', '歷程'], ['settings', '設定']];
+      body = `<div class="tabs admin-tabs" aria-label="管理分頁">${tabs.map(([id, label]) => `<button data-admin-tab="${id}" class="${state.adminTab === id ? 'on' : ''}">${label}</button>`).join('')}</div>` + body;
+    }
+  }
   $('#app').innerHTML = headerHtml() + `<div class="main">${body}</div>` + navHtml();
   const header = $('.header');
   if (header) document.documentElement.style.setProperty('--header-h', `${Math.ceil(header.getBoundingClientRect().height)}px`);
@@ -824,6 +836,11 @@ function isRealDateStr(value) {
   const d = new Date(value + 'T00:00:00Z');
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
+const WEEKDAY_ZH = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
+function weekdayName(dateStr) {
+  const d = new Date(String(dateStr || '') + 'T00:00:00Z');
+  return Number.isFinite(d.getTime()) ? (WEEKDAY_ZH[d.getUTCDay()] || '') : '';
+}
 function mondayOfDate(dateStr) {
   const d = new Date(dateStr + 'T00:00:00Z');
   const day = d.getUTCDay();
@@ -1128,10 +1145,13 @@ async function loadScheduleProgressive() {
   const cached = state.admin.scheduleCache[weekLabel];
   if (cached) { state.admin.schedule = cached; }
   state.admin.scheduleLoading = true;
+  state.admin.scheduleError = '';
+  state.admin.scheduleExtrasError = '';
   if (state.view === 'admin' && state.adminTab === 'schedule') render();
   try {
-    const core = await api('adminGetWeekSchedule', { weekLabel, part: 'core' });
+    const core = await api('adminGetWeekSchedule', { weekLabel, part: 'core' }, { timeoutMs: 12000 });
     if (seq !== state.admin.scheduleSeq) return;
+    state.admin.scheduleWeek = core.weekLabel || weekLabel;
     // 若有快取，先把舊的空菜單/訂單數貼回，避免閃爍；extras 回來再更新。
     state.admin.schedule = cached && cached.weekLabel === core.weekLabel
       ? mergeScheduleExtras(core, { sessionExtras: (cached.sessions || []).map((x) => ({ sessionId: x.sessionId, menuCount: x.menuCount, hasMenu: x.hasMenu, orderCount: x.orderCount, orderTotal: x.orderTotal })),
@@ -1139,23 +1159,32 @@ async function loadScheduleProgressive() {
       : core;
     state.admin.scheduleLoading = false;
     if (state.view === 'admin' && state.adminTab === 'schedule') render();
-    const extras = await api('adminGetWeekSchedule', { weekLabel: core.weekLabel, part: 'extras' });
-    if (seq !== state.admin.scheduleSeq) return;
-    const full = mergeScheduleExtras(core, extras);
-    state.admin.schedule = full;
-    state.admin.scheduleCache[core.weekLabel] = full;
+    try {
+      const extras = await api('adminGetWeekSchedule', { weekLabel: core.weekLabel, part: 'extras' }, { timeoutMs: 12000 });
+      if (seq !== state.admin.scheduleSeq) return;
+      const full = mergeScheduleExtras(core, extras);
+      state.admin.schedule = full;
+      state.admin.scheduleCache[core.weekLabel] = full;
+      state.admin.scheduleExtrasError = '';
+    } catch (e) {
+      if (seq !== state.admin.scheduleSeq) return;
+      // extras 失敗：保留 core 可操作，明確標示並提供重試，不可無限顯示「載入中」。
+      state.admin.scheduleExtrasError = e.message || '空菜單／訂單數載入失敗。';
+      toast(`排程補充資料載入失敗：${state.admin.scheduleExtrasError}`);
+    }
     if (state.view === 'admin' && state.adminTab === 'schedule') render();
   } catch (e) {
     if (seq !== state.admin.scheduleSeq) return;
     state.admin.scheduleLoading = false;
-    toast(e.message);
+    state.admin.scheduleError = e.message || '排程載入失敗。';
+    toast(`排程載入失敗：${state.admin.scheduleError}`);
     if (state.view === 'admin' && state.adminTab === 'schedule') render();
   }
 }
 async function loadAdminTab(tab, opts = {}) {
   state.adminTab = tab;
   try {
-    if (tab === 'dashboard') { state.admin.dashboard = await api('adminGetDashboard'); state.admin.overdue = await api('adminGetOverdueList').catch(() => ({ overdue: [] })); }
+    if (tab === 'dashboard') { const [dashboard, overdue] = await Promise.all([api('adminGetDashboard'), api('adminGetOverdueList').catch(() => ({ overdue: [] }))]); state.admin.dashboard = dashboard; state.admin.overdue = overdue; }
     else if (tab === 'schedule') {
       if (opts.progressive) { await loadScheduleProgressive(); return; }
       state.admin.schedule = await api('adminGetWeekSchedule', state.admin.scheduleWeek ? { weekLabel: state.admin.scheduleWeek } : {});
@@ -1164,10 +1193,10 @@ async function loadAdminTab(tab, opts = {}) {
     else if (tab === 'menu') state.admin.catalog = await api('adminCatalog');
     else if (tab === 'users') state.admin.users = await api('adminListUsers');
     else if (tab === 'verify') state.admin.verify = null;
-    else if (tab === 'settings') { state.admin.settings = await api('adminGetSettings'); state.admin.aiSettings = await api('aiGetSettings').catch(() => ({ loadError: true })); state.admin.changelogManage = await api('getChangelog').catch(() => ({ changelog: [] })); }
+    else if (tab === 'settings') { const [settings, aiSettings, changelogManage] = await Promise.all([api('adminGetSettings'), api('aiGetSettings').catch(() => ({ loadError: true })), api('getChangelog').catch(() => ({ changelog: [] }))]); state.admin.settings = settings; state.admin.aiSettings = aiSettings; state.admin.changelogManage = changelogManage; }
     else if (tab === 'leave') state.admin.leaves = await api('adminListLeave');
     else if (tab === 'reco') state.admin.reco = await api('listRecommendations').catch(() => ({ recommendations: [] }));
-    else if (tab === 'daily') { state.admin.daily = await api('adminGetDailyMenus', { month: state.admin.dailyMonth || taipeiToday().slice(0, 7) }); if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog'); }
+    else if (tab === 'daily') { const [daily, catalog] = await Promise.all([api('adminGetDailyMenus', { month: state.admin.dailyMonth || taipeiToday().slice(0, 7) }), state.admin.catalog ? Promise.resolve(state.admin.catalog) : api('adminCatalog')]); state.admin.daily = daily; state.admin.catalog = catalog; }
     else if (tab === 'activity') state.admin.activity = await api('adminGetActivityLog', { limit: 50 });
     else if (tab === 'treat') state.admin.treat = await api('adminGetTreatSessions');
   } catch (e) { toast(e.message); }
@@ -1194,7 +1223,7 @@ function renderAdmin() {
       ${(d.byStore || []).map((b) => `<p>${esc(b.storeName)}：${esc(b.count)} 筆 · ${money(b.totalAmount)}</p>`).join('')}
       <p class="muted">今日值日：${(d.dutyStudents || []).map((x) => `${esc(x.seatNo)} ${esc(x.studentName)}`).join('、') || '未排定'}</p>
       <div class="row"><button class="btn secondary" data-action="duty-set">指派值日</button><button class="btn secondary" data-action="duty-clear">清除今日值日</button></div>
-      <details class="compact-details"><summary>未繳清名單（${esc((d.unpaidDebtors || []).length)} 人）</summary>${(d.unpaidDebtors || []).slice(0, 20).map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無未繳。</p>'}</details>
+      <details class="compact-details" open><summary>未繳清名單（${esc((d.unpaidDebtors || []).length)} 人）</summary>${(d.unpaidDebtors || []).map((u) => `<div class="debtor-row"><div><b>${esc(u.seatNo)} ${esc(u.studentName)}</b><div class="small muted">待繳 ${money(u.debt)}（${esc(u.orderCount)} 筆）· 錢包 ${money(u.walletBalance)}</div></div><button class="btn" data-action="dash-settle-all" data-user="${esc(u.userId)}">繳清全部 ${money(u.debt)}</button></div>`).join('') || '<p class="muted">無未繳。</p>'}</details>
       <details class="compact-details"><summary>逾期未結（${esc(overdue.length)} 人）</summary>${overdue.map((u) => `<p>${esc(u.seatNo)} ${esc(u.studentName)}：${money(u.debt)}（${esc(u.orderCount)} 筆）</p>`).join('') || '<p class="muted">無逾期。</p>'}</details>
       ${itemSummaryHtml(d)}
       <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(state.admin.dashboardOrdersExpanded ? (d.orders || []) : (d.orders || []).slice(0, 30)).map((o) => orderCardHtml(o, { title: `${o.seatNo || ''} ${o.studentName || ''}`.trim(), actions: `<button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消此訂單</button>` })).join('') || '<p class="muted">這天尚無訂單。</p>'}${(d.orders || []).length > 30 ? `<button class="btn secondary block" data-action="dashboard-orders-toggle">${state.admin.dashboardOrdersExpanded ? '收合明細（只顯示前 30 筆）' : `顯示全部 ${esc((d.orders || []).length)} 筆明細`}</button>` : ''}</details></div>
@@ -1208,9 +1237,13 @@ function renderAdmin() {
       <button class="btn secondary" data-action="schedule-prev-week">‹ 上一週</button>
       <button class="btn secondary" data-action="schedule-this-week">本週</button>
       <button class="btn secondary" data-action="schedule-next-week">下一週 ›</button>`) +
-    `<div class="card compact-card"><h2>週排程：${esc(wk)}</h2><p class="muted">載入場次中…</p>
-      ${dates.map((d) => `<details class="schedule-day"><summary><span><b>${esc(d)}（${esc(weekdayName(d))}）</b></span><span class="muted">載入中</span></summary><p class="muted">載入中…</p></details>`).join('')}
-    </div>`;
+    (state.admin.scheduleError && !state.admin.scheduleLoading
+      ? `<div class="card compact-card"><h2>週排程：${esc(wk)}</h2>
+        <p class="status-pill warn">排程載入失敗：${esc(state.admin.scheduleError)}</p>
+        <button class="btn block cta" data-action="schedule-retry">重新載入排程</button></div>`
+      : `<div class="card compact-card"><h2>週排程：${esc(wk)}</h2><p class="muted">載入場次中…</p>
+        ${dates.map((d) => `<details class="schedule-day"><summary><span><b>${esc(d)}（${esc(weekdayName(d))}）</b></span><span class="muted">載入中</span></summary><p class="muted">載入中…</p></details>`).join('')}
+      </div>`);
   } else if (t === 'schedule' && state.admin.schedule) {
     const s = state.admin.schedule;
     const hol = new Set(s.holidayDates || []);
@@ -1233,6 +1266,7 @@ function renderAdmin() {
       <button class="btn secondary" data-action="jump" data-target="recurring-card">固定店家</button>`) +
     `<div class="card compact-card"><h2>週排程：${esc(s.friendlyLabel || s.weekLabel)} <span class="muted">（${esc(s.weekLabel)}）</span></h2>
       <p class="muted">共 ${esc(summary.total ?? (s.sessions || []).length)} 場 · 開放 ${esc(summary.open ?? 0)} · 草稿 ${esc(summary.draft ?? 0)} · 已截止 ${esc(summary.cutoff ?? 0)} · 已關閉 ${esc(summary.closed ?? 0)} · 空菜單 ${summary.emptyMenu == null ? '…' : esc(summary.emptyMenu)} · 訂單 ${summary.orders == null ? '…' : esc(summary.orders)} 筆。${s.partial ? '（空菜單／訂單數載入中）' : ''}預設先看下週；新增後會自動切到該場次所在週。</p>
+      ${state.admin.scheduleExtrasError ? `<p class="status-pill warn">空菜單／訂單數載入失敗：${esc(state.admin.scheduleExtrasError)} <button class="btn secondary btn-inline" data-action="schedule-retry">重新載入</button></p>` : ''}
       ${summary.emptyMenu ? `<p class="status-pill warn">這一週有 ${esc(summary.emptyMenu)} 場沒有可用品項，學生點入會看到空菜單。請到「每日菜單」補品項，或編輯／關閉該場次。</p>` : ''}
       ${dates.map((d) => {
         const rows = byDate.get(d) || [];
@@ -1472,6 +1506,54 @@ function renderAdmin() {
   } else body = `<div class="card"><p class="muted">載入中…</p></div>`;
   return `<div class="tabs admin-tabs" aria-label="管理分頁">${tabs.map(([id, label]) => `<button data-admin-tab="${id}" class="${t === id ? 'on' : ''}" aria-current="${t === id ? 'page' : 'false'}">${label}</button>`).join('')}</div>${body}`;
 }
+// 一鍵繳清全部費用：先向後端預覽（筆數/總額/錢包抵扣/應收現金），確認後才執行；
+// 後端會比對預覽值，期間金額變動就擋下並要求重新確認。
+async function openSettleAllModal(userId) {
+  if (!userId) return;
+  openModal('<h2>繳清全部費用</h2><p class="muted">正在計算待繳筆數與金額…</p>');
+  let p;
+  try { p = await api('adminPreviewSettleAll', { userId }); }
+  catch (e) { closeModal(); toast(e.message); return; }
+  if (!p.unpaidOrders) {
+    openModal(`<h2>繳清全部費用</h2><p class="status-pill">${esc(p.student?.seatNo || '')} ${esc(p.student?.name || '')} 目前沒有待繳費用。</p>
+      <button class="btn secondary block" data-close-btn>關閉</button>`);
+    return;
+  }
+  openModal(`<h2>繳清全部費用</h2>
+    <p><b>${esc(p.student?.seatNo || '')} 號 ${esc(p.student?.name || '')}</b>，將一次結清全部待繳訂單。</p>
+    <div class="settle-all-summary">
+      <div><span>待繳筆數</span><b>${esc(p.unpaidOrders)} 筆</b></div>
+      <div><span>待繳總額</span><b>${money(p.outstandingAmount)}</b></div>
+      <div><span>錢包餘額</span><b>${money(p.walletBalance)}</b></div>
+      <div><span>錢包抵扣</span><b>${money(p.walletUsedAmount)}</b></div>
+      <div class="cash-due"><span>實際應收現金</span><b>${money(p.cashDueAmount)}</b></div>
+    </div>
+    <p class="muted">確認後訂單會標記為已付並扣錢包抵扣金額；若期間金額有變動，系統會擋下並要求重新確認。</p>
+    <button class="btn block cta" id="btn-settle-all-go">確認繳清 ${money(p.outstandingAmount)}（收現金 ${money(p.cashDueAmount)}）</button>
+    <button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+  $('#btn-settle-all-go').onclick = async () => {
+    const btn = $('#btn-settle-all-go');
+    btn.disabled = true; btn.textContent = '繳清中…';
+    try {
+      const r = await api('adminSettleAll', {
+        userId, confirm: true,
+        expectedOrders: p.unpaidOrders, expectedCents: p.outstandingCents, expectedWalletCents: p.walletBalanceCents,
+      });
+      closeModal();
+      toast(`已繳清 ${r.settledOrders} 筆、共 ${money(r.settled)}（錢包抵 ${money(r.walletUsed)}，收現金 ${money(r.cashCollected)}）。${r.remainingDebtCents > 0 ? `期間新增待繳 ${money(r.remainingDebt)}（${r.remainingOrders} 筆）未結清，請重新確認。` : ''}`);
+      if (state.adminTab === 'verify' && state.verifySeatNo) {
+        const v = await api('adminResolveSeat', { seatNo: state.verifySeatNo });
+        renderVerifyResult(v);
+      } else if (state.adminTab === 'dashboard') {
+        await loadAdminTab('dashboard'); render();
+      }
+    } catch (e) {
+      toast(e.message);
+      if (e.code === 'SETTLE_ALL_CONFIRM_REQUIRED') { await openSettleAllModal(userId); return; }
+      btn.disabled = false; btn.textContent = `確認繳清 ${money(p.outstandingAmount)}（收現金 ${money(p.cashDueAmount)}）`;
+    }
+  };
+}
 function renderVerifyResult(v, { scrollToResult = false } = {}) {
   const el = $('#verify-result'); if (!el) return;
   state.verifySeatNo = v.student?.seatNo || v.student?.studentNo || '';
@@ -1490,7 +1572,10 @@ function renderVerifyResult(v, { scrollToResult = false } = {}) {
         <div><span>錢包餘額</span><b>${money(v.walletBalance)}</b></div>
         <div class="${Number(v.totalDebt) > 0 ? 'has-debt' : ''}"><span>總欠費</span><b>${money(v.totalDebt)}</b></div>
       </div>
-      <button class="btn secondary block" data-action="v-topup" data-user="${esc(v.student?.id)}">儲值</button>
+      ${Number(v.totalDebt) > 0
+        ? `<button class="btn block cta" data-action="v-settle-all" data-user="${esc(v.student?.id)}">繳清全部費用 ${money(v.totalDebt)}</button>`
+        : '<button class="btn secondary block cta" disabled>已繳清，無待繳費用</button>'}
+      <button class="btn secondary block" data-action="v-topup" data-user="${esc(v.student?.id)}" style="margin-top:8px">儲值</button>
     </div>
     ${group('今日訂單（取餐優先）', todayOrders, '今日沒有訂單。')}
     ${group('歷史／其他未繳訂單', otherUnpaid, '沒有其他未繳訂單。')}`;
@@ -1626,7 +1711,9 @@ document.addEventListener('click', async (e) => {
     else if (a === 'order-filter') { state.orderFilter = act.dataset.filter || 'all'; render(); }
     else if (a === 'user-clear-search') { state.userSearch = ''; render(); const el = $('#user-search'); if (el) el.focus({ preventScroll: true }); }
     else if (a === 'daily-add-item') { if (!state.admin.catalog) state.admin.catalog = await api('adminCatalog'); openDailyItemModal(act.dataset.date || ''); }
-    else if (a === 'refresh') { await bootstrap(); if (state.view === 'vote') { state.votes = await api('getVotes').catch(() => state.votes); } if (state.view === 'wallet') { state.wallet = await api('getWalletHistory').catch(() => state.wallet); state.debts = await api('debtList').catch(() => state.debts); } if (state.view === 'calendar') { state.calendar = await api('calendarList', { month: state.calMonth || taipeiToday().slice(0, 7) }).catch(() => state.calendar); } if (state.view === 'admin') await loadAdminTab(state.adminTab); render(); toast('已更新。'); }
+    else if (a === 'reload-page') { location.reload(); }
+    else if (a === 'schedule-retry') { render(); await loadAdminTab('schedule', { progressive: true }); render(); }
+    else if (a === 'refresh') { await bootstrap(); if (state.view === 'vote') { state.votes = await api('getVotes').catch(() => state.votes); } if (state.view === 'wallet') { state.wallet = await api('getWalletHistory').catch(() => state.wallet); state.debts = await api('debtList').catch(() => state.debts); } if (state.view === 'calendar') { state.calendar = await api('calendarList', { month: state.calMonth || taipeiToday().slice(0, 7) }).catch(() => state.calendar); } if (state.view === 'admin') await loadAdminTab(state.adminTab, { progressive: state.adminTab === 'schedule' }); render(); toast('已更新。'); }
     else if (a === 'show-qr-pay') showMyQr('pay');
     else if (a === 'show-qr-pickup') showMyQr('pickup');
     else if (a === 'wallet-more') { const more = await api('getWalletHistory', { page: (state.wallet?.page || 1) + 1 }); state.wallet = { ...more, transactions: [...(state.wallet?.transactions || []), ...(more.transactions || [])] }; render(); }
@@ -1940,6 +2027,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'scan') { startScanner(); }
     else if (a === 'resolve-pin') { const pin = $('#verify-pin').value.trim(); if (pin.length !== 4) { toast('請輸入 4 位 PIN。'); return; } const v = await api('adminResolvePin', { pin }); renderVerifyResult(v, { scrollToResult: true }); }
     else if (a === 'resolve-seat') { const seat = $('#verify-seat').value.trim(); if (!seat) return; const v = await api('adminResolveSeat', { seatNo: seat }); renderVerifyResult(v, { scrollToResult: true }); }
+    else if (a === 'v-settle-all' || a === 'dash-settle-all') { await openSettleAllModal(act.dataset.user); }
     else if (a === 'v-settle') { const r = await api('adminSettleCash', { userId: state.verifyUserId, orderIds: [act.dataset.order] }); toast('已結帳（現金 ' + money(r.settled) + '，其中錢包抵 ' + money(r.walletUsed) + '）。'); if (state.verifySeatNo) { const v = await api('adminResolveSeat', { seatNo: state.verifySeatNo }); renderVerifyResult(v); } }
     else if (a === 'v-pickup') { await api('adminConfirmPickup', { userId: state.verifyUserId, orderIds: [act.dataset.order] }); toast('已標記取餐。'); if (state.verifySeatNo) { const v = await api('adminResolveSeat', { seatNo: state.verifySeatNo }); renderVerifyResult(v); } }
   } catch (err) { toast(err.message || '操作失敗。'); }

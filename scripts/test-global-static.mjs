@@ -52,4 +52,28 @@ assert.deepEqual([...new Set(dup)], [], `重複 id: ${dup}`);
 assert(/\.btn\{[^}]*min-height:50px/.test(css) || /min-height:50px;min-width:48px/.test(css), '一般按鈕至少 50px');
 assert(/--nav-h:\s*68px/.test(css) && /\.nav button\{[^}]*min-height:var\(--nav-h\)/.test(css), '底部導覽至少 68px');
 
+// 未定義函式呼叫不可回歸（2026-12-14：weekdayName 未定義導致點排程 render 拋錯、完全沒反應）
+{
+  const defined = new Set();
+  for (const m of app.matchAll(/function\s+([A-Za-z_$][\w$]*)\s*\(/g)) defined.add(m[1]);
+  for (const m of app.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) defined.add(m[1]);
+  for (const m of app.matchAll(/\(\s*([A-Za-z_$][\w$]*)\s*(?:,|\))/g)) defined.add(m[1]);
+  const builtins = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'new', 'await', 'async', 'function',
+    'Number', 'String', 'Boolean', 'Array', 'Object', 'JSON', 'Math', 'Date', 'Promise', 'Set', 'Map', 'Intl', 'URL',
+    'Blob', 'FileReader', 'FormData', 'AbortSignal', 'Uint8Array', 'Error', 'confirm', 'prompt', 'alert',
+    'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'parseInt', 'parseFloat', 'isNaN',
+    'encodeURIComponent', 'decodeURIComponent', 'fetch', 'atob', 'createImageBitmap', 'File',
+    // 以下為字串/註解片段與解構參數的誤報（fmt/rgba/of/W 在文字中，onConfirm 為函式參數）
+    'fmt', 'rgba', 'of', 'W', 'onConfirm']);
+  const undefinedCalls = new Set();
+  for (const m of app.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    if (!defined.has(m[1]) && !builtins.has(m[1])) undefinedCalls.add(m[1]);
+  }
+  assert.deepEqual([...undefinedCalls], [], `前端呼叫未定義函式: ${[...undefinedCalls]}`);
+  assert(app.includes('function weekdayName('), 'weekdayName 必須有定義');
+  assert(app.includes('data-action="schedule-retry"') && app.includes('scheduleError'), '排程載入失敗須有錯誤與重試');
+  assert(app.includes('data-action="v-settle-all"') && app.includes('data-action="dash-settle-all"'), '核銷與總覽須有繳清全部按鈕');
+  assert(app.includes("api('adminPreviewSettleAll'") && app.includes("api('adminSettleAll'"), '繳清全部須先預覽再確認');
+}
+
 console.log(`test-global-static: PASS (${dataActions.size} data-actions, ${apiActions.size} API actions)`);

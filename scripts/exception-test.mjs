@@ -15,9 +15,10 @@ import { execSync } from 'node:child_process';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const BASE = process.env.API_BASE || 'http://localhost:8791';
-const PERSIST = process.env.PERSIST_TO || '/tmp/health-exc/state';
+const PERSIST = process.env.PERSIST_TO || join(tmpdir(), 'health-exc/state');
 const DEFAULT_HASH = 'ebcc41fc7a43d42d6b6b61b1817574e0ec01880db44ae9a58c926b883d03e537';
 const DEFAULT_SALT = '3f9c2e7a1b5d8f0e6a4c2b8d9e7f1a3c';
 const TS = Date.now().toString(36);
@@ -94,7 +95,7 @@ function weekLabelOf(dateStr) {
   const week = Math.floor((Date.parse(monday + 'T00:00:00Z') - jan1.getTime()) / (7 * 86400000)) + 1;
   return `${year}-W${week}`;
 }
-function execSql(sql, file = '/tmp/health-exc/exc-reset.sql') {
+function execSql(sql, file = join(tmpdir(), 'health-exc/exc-reset.sql')) {
   writeFileSync(file, sql);
   execSync(`npx wrangler d1 execute ordering-master-db --local --persist-to ${PERSIST} --file ${file}`, { stdio: 'pipe' });
 }
@@ -832,12 +833,12 @@ async function main() {
   section('5b DB 約束強制執行');
   const sqlFails = (name, sql) => {
     let threw = false;
-    try { execSql(sql, '/tmp/health-exc/exc-constraint.sql'); } catch { threw = true; }
+    try { execSql(sql, join(tmpdir(), 'health-exc/exc-constraint.sql')); } catch { threw = true; }
     check(name, threw, 'SQL 應被約束擋下但成功了');
   };
   const sqlOk = (name, sql) => {
     let ok = true, err = '';
-    try { execSql(sql, '/tmp/health-exc/exc-constraint.sql'); } catch (e) { ok = false; err = String(e.message || e).slice(0, 160); }
+    try { execSql(sql, join(tmpdir(), 'health-exc/exc-constraint.sql')); } catch (e) { ok = false; err = String(e.message || e).slice(0, 160); }
     check(name, ok, err);
   };
   sqlFails('FK 孤兒訂單被擋', `INSERT INTO orders (id,class_id,session_id,user_id,created_at,updated_at) VALUES ('exc-orphan','demo','no-session','no-user',0,0);`);
@@ -860,7 +861,7 @@ INSERT INTO sessions (id,class_id,store_id,order_date,cutoff_at,cutoff_iso,week_
   sqlOk('CASCADE 刪學生連帶 token', `DELETE FROM users WHERE id='exc-user-x';`);
   {
     let tokenLeft = true;
-    try { execSql(`INSERT INTO auth_tokens (id,class_id,user_id,token_hash,expires_at,created_at) VALUES ('exc-token2','exc-class','exc-user-x','exc-hash',9999999999999,0);`, '/tmp/health-exc/exc-constraint.sql'); } catch { tokenLeft = false; }
+    try { execSql(`INSERT INTO auth_tokens (id,class_id,user_id,token_hash,expires_at,created_at) VALUES ('exc-token2','exc-class','exc-user-x','exc-hash',9999999999999,0);`, join(tmpdir(), 'health-exc/exc-constraint.sql')); } catch { tokenLeft = false; }
     check('CASCADE 後 token 已不存在（同 hash 可重用需先過 FK，孤兒被擋）', tokenLeft === false);
   }
   sqlOk('清理約束測試資料', `
