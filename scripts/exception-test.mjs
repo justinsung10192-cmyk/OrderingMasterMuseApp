@@ -131,6 +131,7 @@ async function loginSetup(seat, name, password) {
   if (!l.ok) throw new Error(`login ${seat} failed: ${l.raw}`);
   const s = await gas('completeSetup', { studentName: name, password }, l.data.token);
   if (!s.ok) throw new Error(`completeSetup ${seat} failed: ${s.raw}`);
+  await gas('pushSubscribe', { endpoint: `https://push.example.test/exc-${seat}-${Date.now()}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, s.data.token);
   return s.data.token;
 }
 
@@ -819,6 +820,8 @@ async function main() {
   const reloginAdmin = await gas('login', { studentNo: '05', password: 'AdminPass123' });
   expectOk('清除後管理員可重新登入（帳號保留）', reloginAdmin);
   adminToken = reloginAdmin.data.token;
+  // resetAll 會清推播訂閱與 token（硬性門檻下重新登入後須重新訂閱才能寫入）
+  await gas('pushSubscribe', { endpoint: `https://push.example.test/exc-admin-after-reset-${Date.now()}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, adminToken);
   const dashAfterReset = expectOk('清除後 dashboard', await gas('adminGetDashboard', {}, adminToken));
   check('清除後 dashboard 為空', dashAfterReset?.totalOrders === 0 && dashAfterReset?.orders?.length === 0);
   const relogin01 = await gas('login', { studentNo: '01', password: 'Student01pass' });

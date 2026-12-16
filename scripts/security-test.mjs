@@ -84,6 +84,7 @@ async function main() {
   const s2 = await gas('login', { studentNo: '02', password: 'lunch1234' });
   const s2Setup = await gas('completeSetup', { studentName: '同學02', password: 'Student02pass' }, s2.data.token);
   const stu02 = s2Setup.data.token;
+  for (const [tk, nm] of [[adminToken, 'admin'], [stu01, 'stu01'], [stu02, 'stu02']]) await gas('pushSubscribe', { endpoint: `https://push.example.test/sec-${nm}-${TS}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, tk);
   const users = await gas('adminListUsers', {}, adminToken);
   const u01 = users.data.users.find((u) => u.studentNo === '01');
   const u02 = users.data.users.find((u) => u.studentNo === '02');
@@ -160,6 +161,7 @@ async function main() {
   check('師長不可訂餐', tOrder.ok === false);
   const tAdmin = await gas('adminGetDashboard', {}, tToken);
   check('師長不可看管理總覽', tAdmin.ok === false);
+  await gas('pushSubscribe', { endpoint: `https://push.example.test/sec-teacher-${TS}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, tToken);
   const tCal = await gas('calendarCreate', { eventDate: taipeiToday(4), title: `S-師長事件-${TS}` }, tToken);
   check('師長可新增行事曆事件', tCal.ok === true);
 

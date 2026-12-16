@@ -103,3 +103,17 @@
 - `adminReopenSession`：重新開放已關閉場次；截止已過需 `confirmPastCutoff=true`。
 - `adminGetWeekSchedule`：回傳 dates、friendlyLabel、summary，場次含 status／menuCount／orderCount／isHoliday；店家含一般／每日菜單數。漸進載入可帶 `part=core`（先回場次／店家／放假，menuCount／orderCount 為 null、partial=true）再帶 `part=extras`（後補 sessionExtras 空菜單／訂單數、店家菜單數、固定店家、summaryPatch）；不帶 part 為完整回傳。
 - 每日菜單：`adminImportMonthlyMenu` 與廠商 entries 匯入會建立草稿場次；`adminGetDailyMenus` 回傳 days 分組與空菜單場次數。
+
+## 門檻與角色補充（2026-12-16）
+
+- `PUSH_REQUIRED`（403）：帳號無 push 訂閱時主要寫入操作被拒；登入/首次設定/
+  推播訂閱/公開設定/登出/bootstrap/唯讀查詢豁免。前端另以 standalone + 本機
+  訂閱 + 通知權限做全屏門檻（standalone 後端無法驗證）。
+- 角色新增 `Officer`（幹部）：`officerGetTodayOrders`（幹部/管理員，固定今日唯讀，
+  不含錢包總額/未繳名單）、`getTempAdminStatus`（幹部/管理員）。
+- `adminSetTempAdminAuthorized`（僅 Admin）：指定/取消幹部臨時管理員授權。
+  臨時管理員（週一至週五、非放假、管理員 10:00 前未活動時 10:00–14:00 自動啟動）
+  可執行日常管理 action，但 `adminSetRole`、`adminSetTempAdminAuthorized`、
+  `adminCreateUser`、`adminDeleteUser`、`adminSetUserDisabled`、`adminResetPassword`、
+  `adminResetAllData`、`adminRestoreBackup`、`adminExportBackup`、`aiSaveSettings`、
+  `adminSaveSettings` 一律 `FORBIDDEN`；寫入操作 audit 另記 `tempAdminAction`。

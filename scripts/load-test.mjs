@@ -77,6 +77,7 @@ async function main() {
   const stu = await gas('login', { studentNo: '01', password: 'lunch1234' });
   const stuSetup = await gas('completeSetup', { studentName: '同學01', password: 'Student01pass' }, stu.data.token);
   const stuToken = stuSetup.data.token;
+  for (const [tk, nm] of [[adminToken, 'admin'], [stuToken, 'stu01']]) await gas('pushSubscribe', { endpoint: `https://push.example.test/load-${nm}-${TS}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, tk);
 
   const store = await gas('adminSaveStore', { name: `L-壓測店-${TS}` }, adminToken);
   const item = await gas('adminSaveMenuItem', { storeId: store.data.storeId, name: '壓測蛋餅', price: 50 }, adminToken);

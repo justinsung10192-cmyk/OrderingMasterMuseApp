@@ -126,7 +126,7 @@ const state = {
   wallet: null, votes: null, calendar: null, changelog: [],
   menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(), orderFilter: 'all', userSearch: '', scheduleOpenDates: new Set(), dailyOpenDates: new Set(),
   admin: { dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0, scheduleError: '', scheduleExtrasError: '' },
-  verify: null, scanner: null, qrTimer: null,
+  verify: null, scanner: null, qrTimer: null, pushSubscribed: null, gateChecking: false,
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
 async function api(action, data = {}, { timeoutMs = 30000 } = {}) {
@@ -138,7 +138,9 @@ async function api(action, data = {}, { timeoutMs = 30000 } = {}) {
   }
   let j;
   try { j = await res.json(); } catch { throw new Error('伺服器回應異常，請稍後再試。'); }
-  if (!j.ok) { const e = new Error(j.error || '操作失敗。'); e.code = j.code; throw e; }
+  if (!j.ok) { const e = new Error(j.error || '操作失敗。'); e.code = j.code;
+    if (e.code === 'PUSH_REQUIRED' && state.user && !state.user.mustChangePassword) { state.pushSubscribed = false; closeModal(); render({ scroll: 'top' }); }
+    throw e; }
   return j.data;
 }
 function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; $('#toast-root').appendChild(t); setTimeout(() => t.remove(), 2600); }
@@ -212,7 +214,7 @@ function renderLogin() {
       if ($('#login-remember').checked) localStorage.setItem('meal.remember', JSON.stringify({ studentNo, password }));
       else localStorage.removeItem('meal.remember');
       if (r.user.mustChangePassword) { renderSetup(); return; }
-      await bootstrap(); await navigate('order'); maybeAutoGuide();
+      await refreshPushState(); await bootstrap(); await navigate('order');
     } catch (e) { $('#login-err').textContent = e.code ? e.message : '無法連線到伺服器，請檢查網路後再試。'; }
   };
   $('#login-pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#btn-login').click(); });
@@ -238,7 +240,7 @@ function renderSetup() {
     if (pw !== pw2) { $('#setup-err').textContent = '兩次輸入的新密碼不一致。'; return; }
     try {
       const r = await api('completeSetup', { studentName: $('#setup-name').value.trim(), password: pw });
-      setToken(r.token); state.user = r.user; toast('設定完成，歡迎！'); await bootstrap(); await navigate('order'); maybeAutoGuide();
+      setToken(r.token); state.user = r.user; toast('設定完成，歡迎！'); await refreshPushState(); await bootstrap(); await navigate('order');
     } catch (e) { $('#setup-err').textContent = e.message; }
   };
 }
@@ -257,13 +259,47 @@ function headerHtml() {
     <div class="wallet">${esc(u.name || '')}（${esc(u.seatNo || u.studentNo || '')}）· <b>${money(u.walletBalance)}</b>${state.boot?.pureBalanceMode ? ' · 純儲值' : ''}</div>
     <button class="btn secondary refresh-btn" data-action="refresh" aria-label="重新整理">↻ 更新</button></div></header>`;
 }
+function roleLabel(r) { return { Admin: '管理員', Teacher: '師長', Officer: '幹部', Student: '學生' }[r] || r || ''; }
+function fmtTaipeiTime(ms) {
+  if (!ms) return '尚無紀錄';
+  try { return new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms)); }
+  catch (_) { return new Date(ms).toLocaleString(); }
+}
+function tempAdminStatusHtml(st, { authorized = false } = {}) {
+  if (!st) return '<p class="muted">臨時管理員狀態載入中…</p>';
+  if (st.active) {
+    const left = Math.max(0, Number(st.expiresAt || 0) - Date.now());
+    const h = Math.floor(left / 3600000), m = Math.floor((left % 3600000) / 60000);
+    return `<p class="status-pill ok">臨時管理員已啟動，至今日 14:00 失效（剩 ${h} 小時 ${m} 分）</p>`;
+  }
+  const reason = { weekend: '今日週末，不啟動臨時管理員。', holiday: '今日放假，不啟動臨時管理員。',
+    'admin-used': '管理員今日 10:00 前已使用系統，今日不啟動臨時管理員。',
+    'before-10': '尚未到 10:00；若管理員 10:00 前未使用系統，授權幹部將自動取得臨時管理員至 14:00。',
+    expired: '今日臨時管理員已於 14:00 失效。', 'no-authorized': '尚未指定任何臨時管理員授權幹部。' }[st.reason] || st.reasonLabel || '';
+  return `<p class="status-pill warn">${esc(reason)}</p>${authorized ? '<p class="muted">你已被授權為臨時管理員候選。</p>' : ''}`;
+}
+function renderOfficer() {
+  const d = state.officer;
+  const st = d?.tempAdmin || state.boot?.tempAdmin;
+  const head = `<div class="card"><h2>幹部：當日訂單（唯讀）</h2>
+    <p class="muted">只能查閱今天的訂單明細、品項整理、備註與付款/取餐狀態，不能取消、結帳、取餐或做任何管理操作。</p>
+    ${tempAdminStatusHtml(st, { authorized: !!state.user?.tempAdminAuthorized })}
+    <button class="btn block" data-action="officer-refresh">重新整理當日訂單</button></div>`;
+  if (!d) return head + '<div class="card"><p class="muted">載入中…</p></div>';
+  const orders = d.orders || [];
+  return head + `<div class="card"><h3>${esc(d.date)} 訂單總覽</h3>
+    <p>訂單 <b>${esc(d.totalOrders ?? orders.length)}</b> 筆 · 總額 <b>${money(d.totalAmount)}</b> · 已繳 <b>${money(d.paidAmount)}</b> · 待繳 <b>${money(d.outstandingAmount)}</b> · 已取餐 <b>${esc(d.pickedUp ?? 0)}</b></p>
+    ${itemSummaryHtml(d)}</div>
+    <div class="card"><h3>訂單明細（${orders.length} 筆）</h3>
+    ${orders.map((o) => orderCardHtml(o, { title: `${o.seatNo || o.studentNo || ''} ${o.studentName || ''}`.trim() })).join('') || '<p class="muted">今天尚無訂單。</p>'}</div>`;
+}
 function navHtml() {
   // 師長僅行事曆＋設定（舊系統 getNavItems）；學生與管理員照舊。
   const role = state.user?.role || '';
   let tabs;
   if (role === 'Teacher') tabs = [['calendar', '行事曆'], ['settings', '設定']];
-  else { tabs = [['order', '訂餐'], ['vote', '投票'], ['wallet', '錢包'], ['calendar', '行事曆'], ['settings', '設定']]; if (role === 'Admin') tabs.push(['admin', '管理']); }
-  const icons = { order: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>', vote: '<path d="M5 12l4 4L19 6"/>', wallet: '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/>', calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>', settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/>', admin: '<path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/>' };
+  else { tabs = [['order', '訂餐'], ['vote', '投票'], ['wallet', '錢包'], ['calendar', '行事曆'], ['settings', '設定']]; if (role === 'Officer') tabs.push(['officer', '幹部']); if (role === 'Admin' || state.boot?.isTempAdmin) tabs.push(['admin', '管理']); }
+  const icons = { order: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>', vote: '<path d="M5 12l4 4L19 6"/>', wallet: '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/>', calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>', settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/>', admin: '<path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/>', officer: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 9h6M9 13h6M9 17h4"/>' };
   return `<nav class="nav" aria-label="主要導覽">${tabs.map(([id, label]) => `<button data-view="${id}" class="${state.view === id ? 'on' : ''}" aria-current="${state.view === id ? 'page' : 'false'}"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${icons[id] || ''}</svg><span>${label}</span></button>`).join('')}</nav>`;
 }
 // 截止倒數（每秒更新，僅顯示用，不發請求）
@@ -283,19 +319,23 @@ function startCountdowns() {
 }
 async function navigate(view) {
   state.view = view;
+  if (gateBlocked()) { render({ scroll: 'top' }); return; }
   render({ scroll: 'top' });
   const loadErr = (e) => { toast(`載入失敗：${e.message}（可切換分頁或按重新整理重試）`); return null; };
   if (view === 'vote') { const [votes, recos] = await Promise.all([state.votes ? Promise.resolve(state.votes) : api('getVotes').catch(loadErr), api('listRecommendations').catch(() => ({ recommendations: [] }))]); state.votes = votes; state.myRecos = recos; }
   if (view === 'wallet') { const [wallet, debts] = await Promise.all([state.wallet ? Promise.resolve(state.wallet) : api('getWalletHistory').catch(loadErr), api('debtList').catch(() => ({ debts: [] }))]); state.wallet = wallet; state.debts = debts; }
   if (view === 'calendar') { state.calMonth = state.calMonth || taipeiToday().slice(0, 7); const [calendar, leaves] = await Promise.all([api('calendarList', { month: state.calMonth }).catch(loadErr), api('listLeave').catch(() => ({ leaves: [] }))]); state.calendar = calendar; state.myLeaves = leaves; }
   if (view === 'settings') { await refreshPushState(); if (!state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || []; }
-  if (view === 'admin') await loadAdminTab(state.adminTab, { progressive: state.adminTab === 'schedule' });
+  if (view === 'officer') { state.officer = await api('officerGetTodayOrders').catch(loadErr); if (state.officer?.tempAdmin && state.boot) state.boot.tempAdmin = state.officer.tempAdmin; }
+  if (view === 'admin') { if (state.user?.role === 'Officer') { const st = await api('getTempAdminStatus').catch(() => null); if (st && state.boot) { state.boot.tempAdmin = st.tempAdmin; state.boot.isTempAdmin = !!st.isTempAdmin; } if (!state.boot?.isTempAdmin) { toast('臨時管理員權限已失效或尚未啟動。'); state.view = 'officer'; state.officer = await api('officerGetTodayOrders').catch(loadErr); render(); return; } } await loadAdminTab(state.adminTab, { progressive: state.adminTab === 'schedule' }); }
   render();
 }
 function render({ scroll = 'preserve' } = {}) {
   const savedScroll = scroll === 'preserve' ? captureScrollState() : null;
   if (state.cdTimer) { clearInterval(state.cdTimer); state.cdTimer = null; }
   if (!state.user) { renderLogin(); return; }
+  if (state.user.mustChangePassword) { renderSetup(); return; }
+  if (gateBlocked()) { renderGate(); return; }
   let body = '';
   try {
     if (state.view === 'order') body = renderOrder();
@@ -303,6 +343,7 @@ function render({ scroll = 'preserve' } = {}) {
     else if (state.view === 'wallet') body = renderWallet();
     else if (state.view === 'calendar') body = renderCalendar();
     else if (state.view === 'settings') body = renderSettings();
+    else if (state.view === 'officer') body = renderOfficer();
     else if (state.view === 'admin') body = renderAdmin();
   } catch (e) {
     // render 例外不可讓點擊看起來完全沒反應：顯示錯誤與重試入口，保留分頁導覽。
@@ -410,10 +451,10 @@ function renderBulletin() {
   }
   let hint = '';
   try {
-    if (!isStandaloneApp() && !localStorage.getItem('meal.guideHintDismissed')) {
-      hint = `<details class="card guide-hint compact-details"><summary>把訂餐通釘選到桌面／開啟通知</summary>
-        <p class="muted">釘選後開啟更快，也才能在 iPhone 開啟訂餐與截止提醒通知。</p>
-        <div class="row"><button class="btn" data-action="guide-install">釘選說明</button><button class="btn secondary" data-action="guide-notify">通知說明</button><button class="btn secondary" data-action="guide-dismiss-hint">不用了</button></div></details>`;
+    if (!isStandaloneApp() || pushSupportState() !== 'on') {
+      hint = `<details class="card guide-hint compact-details"><summary>訂餐通使用門檻：釘選桌面＋開啟通知</summary>
+        <p class="muted">兩項都完成才能使用系統，確保收到訂餐開始、截止與催繳通知。</p>
+        <div class="row"><button class="btn" data-action="guide-install">釘選說明</button><button class="btn secondary" data-action="guide-notify">通知說明</button></div></details>`;
     }
   } catch (_) {}
   return html + hint;
@@ -772,25 +813,61 @@ function openGuide(kind, tab, auto = false) {
     ${kind === 'notify' && pushState === 'off' ? '<button class="btn cta block" data-action="push-toggle">開啟通知</button>' : ''}
     ${kind === 'notify' && pushState === 'on' ? '<button class="btn secondary block" data-action="push-toggle">關閉通知</button>' : ''}
     ${kind === 'notify' && pushState === 'need-install' ? '<button class="btn cta block" data-action="guide-install">先看釘選到桌面說明</button>' : ''}
-    ${guideAuto ? '<div class="row guide-auto-actions"><button class="btn secondary" data-action="guide-snooze">稍後再說</button><button class="btn secondary" data-action="guide-never">不要再提醒</button></div>' : ''}
     <button class="btn secondary block" data-close-btn style="margin-top:10px">關閉</button>`);
   const cb = $('.guide-close'); if (cb) cb.focus({ preventScroll: true });
 }
-const GUIDE_VERSION = 1;
-async function maybeAutoGuide() {
-  try {
-    if (!state.user || state.user.mustChangePassword) return;
-    await refreshPushState();
-    if (isStandaloneApp() && pushSupportState() === 'on') return;
-    let rec = null;
-    try { rec = JSON.parse(localStorage.getItem('meal.guideAuto') || 'null'); } catch (_) {}
-    if (rec?.never && rec.v >= GUIDE_VERSION) return;
-    if (rec?.snoozeUntil && rec.snoozeUntil > Date.now()) return;
-    openGuide(isStandaloneApp() ? 'notify' : 'install', null, true);
-  } catch (_) {}
+/* ---------- 硬性門檻：釘選桌面 + 開啟通知，缺一不可 ---------- */
+function gateStatus() {
+  const standalone = isStandaloneApp();
+  const push = pushSupportState();
+  const notifyOk = push === 'on' && state.pushSubscribed === true && (!('Notification' in window) || Notification.permission === 'granted');
+  return { standalone, push, notifyOk, checking: state.pushSubscribed === null, ok: standalone && notifyOk };
 }
-function guideAutoRecord(patch) {
-  try { localStorage.setItem('meal.guideAuto', JSON.stringify({ v: GUIDE_VERSION, ...patch })); } catch (_) {}
+function gateBlocked() {
+  if (!state.user || state.user.mustChangePassword) return false;
+  return !gateStatus().ok;
+}
+async function recheckGate({ bootstrapIfOpen = true } = {}) {
+  if (state.gateChecking) return gateStatus();
+  state.gateChecking = true;
+  try { await refreshPushState(); } finally { state.gateChecking = false; }
+  const st = gateStatus();
+  if (st.ok && bootstrapIfOpen && state.user && !state.boot) { try { await bootstrap(); } catch (_) {} }
+  if (state.user && !state.user.mustChangePassword) render();
+  return st;
+}
+function renderGate() {
+  if (state.cdTimer) { clearInterval(state.cdTimer); state.cdTimer = null; }
+  const st = gateStatus();
+  const tab = detectDeviceTab();
+  const installSteps = GUIDE_STEPS.install[tab] || [];
+  const notifySteps = GUIDE_STEPS.notify[tab] || [];
+  const item = (done, title, desc, inner) => `<section class="gate-item ${done ? 'done' : 'todo'}">
+      <div class="gate-item-head"><span class="gate-badge">${done ? '已完成' : '未完成'}</span><h3>${title}</h3></div>
+      <p class="muted">${desc}</p>${inner || ''}</section>`;
+  const installInner = st.standalone ? '<p class="status-pill ok">已從桌面圖示開啟</p>'
+    : `<ol class="guide-steps">${installSteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
+       ${typeof deferredInstallPrompt !== 'undefined' && deferredInstallPrompt ? '<button class="btn cta block" data-action="install-app">立即安裝</button>' : ''}
+       <p class="muted">安裝完成後，請關閉此分頁，改從桌面「訂餐通」圖示重新開啟並登入。</p>`;
+  let notifyInner = '';
+  if (st.notifyOk) notifyInner = '<p class="status-pill ok">通知已開啟</p>';
+  else if (st.checking) notifyInner = '<p class="muted">正在檢查通知狀態…</p>';
+  else if (st.push === 'need-install') notifyInner = '<p class="status-pill warn">iPhone/iPad 必須先釘選到桌面，再從桌面圖示開啟，才能開啟通知。</p>';
+  else if (st.push === 'denied') notifyInner = `<p class="status-pill warn">通知已被封鎖，請先依下列步驟解除封鎖，再按「重新檢查」。</p><ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`;
+  else if (st.push === 'unsupported') notifyInner = `<p class="status-pill warn">此瀏覽器不支援推播通知，請改用支援的瀏覽器（iPhone 請用 Safari 釘選後從桌面圖示開啟；Android/電腦請用 Chrome 或 Edge）。</p><ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`;
+  else notifyInner = `<ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol><button class="btn cta block" data-action="push-toggle">開啟通知</button>`;
+  $('#app').innerHTML = `<div class="main gate-main">
+    <div class="login-hero"><h1>訂餐通</h1><p>${esc(state.config?.className || '')} · 使用前請先完成兩項設定</p></div>
+    <div class="card gate-card">
+      <h2>尚未完成設定，暫時不能使用</h2>
+      <p>為確保你能收到<strong>訂餐開始、截止提醒與欠繳催繳</strong>通知，必須同時完成「釘選到桌面」與「開啟通知」，兩項都完成後系統會自動放行。管理員也適用。</p>
+      <p class="muted">目前帳號：${esc(state.user?.name || '')}（${esc(state.user?.seatNo || state.user?.studentNo || '')}）</p>
+      ${item(st.standalone, '1. 釘選到桌面', '把訂餐通加入主畫面／桌面，並從桌面圖示開啟。', installInner)}
+      ${item(st.notifyOk, '2. 開啟通知', '允許訂餐通推播通知。', notifyInner)}
+      <button class="btn block" data-action="gate-recheck">重新檢查</button>
+      <button class="btn danger block" data-action="logout" style="margin-top:10px">登出（換帳號）</button>
+    </div></div>`;
+  window.scrollTo(0, 0);
 }
 function renderSettings() {
   const isAdmin = state.user?.role === 'Admin';
@@ -800,11 +877,11 @@ function renderSettings() {
       <button class="btn secondary" data-action="change-pw">修改密碼</button>
       <button class="btn danger" data-action="logout">登出</button>
     </div><div class="card"><h2>設定</h2>
-    <p>帳號：${esc(state.user?.name)}（${esc(state.user?.seatNo || state.user?.studentNo)}）· 角色：${esc(state.user?.role)}</p>
+    <p>帳號：${esc(state.user?.name)}（${esc(state.user?.seatNo || state.user?.studentNo)}）· 角色：${esc(roleLabel(state.user?.role))}</p>
     <button class="btn secondary block" data-action="change-name">修改姓名</button>
     <button class="btn secondary block" data-action="change-pw" style="margin-top:8px">修改密碼</button>
     <h3>安裝與通知</h3>
-    <p class="status-pill ${isStandaloneApp() ? 'ok' : 'warn'}">${isStandaloneApp() ? '已從桌面圖示開啟' : '尚未從桌面圖示開啟（建議釘選到桌面）'}</p>
+    <p class="status-pill ${isStandaloneApp() ? 'ok' : 'warn'}">${isStandaloneApp() ? '已從桌面圖示開啟' : '尚未從桌面圖示開啟（必須釘選到桌面才能使用）'}</p>
     <p class="status-pill ${pushSupportState() === 'on' ? 'ok' : 'warn'}">通知狀態：${esc(PUSH_STATE_TEXT[pushSupportState()])}${state.config?.pushConfigured ? '' : '（伺服器推播尚未設定）'}</p>
     <button class="btn block cta" data-action="guide-install">釘選到桌面說明</button>
     <button class="btn secondary block cta" data-action="guide-notify" style="margin-top:10px">開啟通知說明</button>
@@ -812,6 +889,7 @@ function renderSettings() {
       : pushSupportState() === 'off' ? '<button class="btn block" data-action="push-toggle" style="margin-top:10px">開啟通知</button>'
       : '<button class="btn secondary block" data-action="guide-notify" style="margin-top:10px">查看開啟方法</button>'}
     <button class="btn danger block" data-action="logout" style="margin-top:8px">登出</button>
+    ${(state.user?.role === 'Officer' || isAdmin) ? `<h3>臨時管理員</h3>${tempAdminStatusHtml(state.boot?.tempAdmin, { authorized: !!state.user?.tempAdminAuthorized })}<p class="muted">最後管理員活動：${esc(fmtTaipeiTime(state.boot?.tempAdmin?.lastAdminActivityAt))}</p>` : ''}
     ${isAdmin ? `<p class="muted" style="margin-top:12px">管理員設定請到「管理」分頁。</p>` : ''}
     <details class="compact-details"><summary>更新日誌</summary>
     ${(state.changelog || []).map((c) => `<p><b>${esc(c.version || '')}</b> ${esc(c.title)}<br><span class="small">${esc(c.body || '')}</span></p>`).join('') || '<p class="muted">尚無更新日誌。</p>'}</details>
@@ -1361,15 +1439,20 @@ function renderAdmin() {
         <button class="btn" data-action="jump" data-target="new-user-row">新增帳號</button>
       </div>
       <div class="card"><h2>帳號管理</h2>
+      <h3>臨時管理員（幹部授權）</h3>
+      ${tempAdminStatusHtml(state.admin.users.tempAdmin)}
+      <p class="muted">授權幹部：${esc((state.admin.users.users || []).filter((u) => u.role === 'Officer' && u.tempAdminAuthorized).map((u) => `${u.seatNo || u.studentNo} ${u.name}`).join('、') || '尚未指定')} · 最後管理員活動：${esc(fmtTaipeiTime(state.admin.users.tempAdmin?.lastAdminActivityAt))}</p>
+      <p class="muted">規則：週一至週五若管理員 10:00 前未使用系統（放假日不啟動），授權幹部 10:00–14:00 自動取得臨時管理員（可日常管理，不可改角色/授權、刪帳號、清除/還原、改敏感設定）。</p>
       <p><b>全班錢包總餘額：${money(state.admin.users.totalWalletBalance)}</b> <span class="muted">（${esc(state.admin.users.nonzeroWalletCount ?? 0)} / ${esc(state.admin.users.walletAccountCount ?? 0)} 個帳號有餘額）</span></p>
-      <div class="row scroll-anchor" id="new-user-row"><input id="nu-no" class="field" placeholder="座號" style="flex:1"><input id="nu-name" class="field" placeholder="姓名" style="flex:1"><input id="nu-pw" class="field" type="password" placeholder="初始密碼（至少 8 字元）" style="flex:1"><select id="nu-role" class="field" style="flex:1"><option value="Student">學生</option><option value="Teacher">師長</option><option value="Admin">管理員</option></select><button class="btn" data-action="add-user">新增帳號</button></div>
+      <div class="row scroll-anchor" id="new-user-row"><input id="nu-no" class="field" placeholder="座號" style="flex:1"><input id="nu-name" class="field" placeholder="姓名" style="flex:1"><input id="nu-pw" class="field" type="password" placeholder="初始密碼（至少 8 字元）" style="flex:1"><select id="nu-role" class="field" style="flex:1"><option value="Student">學生</option><option value="Officer">幹部</option><option value="Teacher">師長</option><option value="Admin">管理員</option></select><button class="btn" data-action="add-user">新增帳號</button></div>
       <p class="muted">新增帳號時由管理員設定初始密碼；若要讓學生用預設密碼登入，可用「重設密碼」將其密碼重設為預設密碼 lunch1234（下次登入需重新設定）。${q ? `目前顯示 ${esc(users.length)} 個符合帳號。` : ''}</p>
       <table class="tbl"><tr><th>座號</th><th>姓名</th><th>角色</th><th>錢包</th><th></th></tr>
-      ${users.map((u) => `<tr><td>${esc(u.seatNo || u.studentNo)}</td><td>${esc(u.name)}${u.dutyExempt ? '（免值日）' : ''}${u.isDisabled ? ' <span class="badge bad">停用</span>' : ''}</td><td>${esc(u.role)}</td><td>${money(u.walletBalance)}</td>
+      ${users.map((u) => `<tr><td>${esc(u.seatNo || u.studentNo)}</td><td>${esc(u.name)}${u.dutyExempt ? '（免值日）' : ''}${u.isDisabled ? ' <span class="badge bad">停用</span>' : ''}</td><td>${esc(roleLabel(u.role))}${u.tempAdminAuthorized ? ' <span class="badge">臨時授權</span>' : ''}</td><td>${money(u.walletBalance)}</td>
         <td><button class="btn secondary" data-action="topup" data-id="${esc(u.id)}">儲值</button>
         <button class="btn secondary" data-action="manual-balance" data-id="${esc(u.id)}">調帳</button>
         <button class="btn secondary" data-action="reset-pw" data-id="${esc(u.id)}">重設密碼</button>
-        <select data-role-select="${esc(u.id)}" class="field role-select" aria-label="角色">${['Student', 'Teacher', 'Admin'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${r === 'Admin' ? '管理員' : r === 'Teacher' ? '師長' : '學生'}</option>`).join('')}</select>
+        <select data-role-select="${esc(u.id)}" class="field role-select" aria-label="角色">${['Student', 'Officer', 'Teacher', 'Admin'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${roleLabel(r)}</option>`).join('')}</select>
+        ${u.role === 'Officer' ? `<button class="btn secondary" data-action="temp-admin-auth" data-id="${esc(u.id)}" data-on="${u.tempAdminAuthorized ? 0 : 1}">${u.tempAdminAuthorized ? '取消臨時授權' : '授權臨時管理員'}</button>` : ''}
         <button class="btn secondary" data-action="duty-exempt" data-id="${esc(u.id)}" data-on="${u.dutyExempt ? 0 : 1}">${u.dutyExempt ? '取消免值日' : '免值日'}</button>
         <button class="btn secondary" data-action="toggle-user" data-id="${esc(u.id)}" data-on="${u.isDisabled ? 1 : 0}">${u.isDisabled ? '啟用' : '停用'}</button>
         <button class="btn danger" data-action="del-user" data-id="${esc(u.id)}">刪除</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">找不到符合的帳號。</td></tr>'}</table></div>`;
@@ -1661,6 +1744,7 @@ function openDailyItemModal(presetDate = '') {
 
 /* ---------- 全域事件委派 ---------- */
 document.addEventListener('click', async (e) => {
+  if (gateBlocked() && !e.target.closest('[data-action]')) { render({ scroll: 'top' }); return; }
   const wBtn = e.target.closest('[data-wrapped]');
   if (wBtn) {
     const w = wBtn.dataset.wrapped;
@@ -1685,16 +1769,24 @@ document.addEventListener('click', async (e) => {
     return;
   }
   const act = e.target.closest('[data-action]');
+  if (gateBlocked()) {
+    const allowed = ['guide-install', 'guide-notify', 'guide-tab', 'guide-kind', 'install-app', 'push-toggle', 'gate-recheck', 'logout'];
+    if (!act || !allowed.includes(act.dataset.action)) { render({ scroll: 'top' }); return; }
+  }
   if (!act) return;
   const a = act.dataset.action;
   try {
-    if (a === 'guide-install') openGuide('install');
+    if (a === 'officer-refresh') { state.officer = await api('officerGetTodayOrders'); if (state.boot && state.officer?.tempAdmin) state.boot.tempAdmin = state.officer.tempAdmin; render(); }
+    else if (a === 'temp-admin-auth') {
+      await api('adminSetTempAdminAuthorized', { userId: act.dataset.id, authorized: act.dataset.on === '1' });
+      toast(act.dataset.on === '1' ? '已授權為臨時管理員候選。' : '已取消臨時管理員授權。');
+      state.admin.users = await api('adminListUsers'); render();
+    }
+    else if (a === 'gate-recheck') { const st = await recheckGate(); toast(st.ok ? '設定完成，歡迎使用訂餐通！' : '尚未完成，請依畫面步驟完成兩項設定。'); }
+    else if (a === 'guide-install') openGuide('install');
     else if (a === 'guide-notify') openGuide('notify');
     else if (a === 'guide-tab') openGuide(guideKind, act.dataset.tab, guideAuto);
     else if (a === 'guide-kind') openGuide(act.dataset.kind, guideTab, guideAuto);
-    else if (a === 'guide-snooze') { guideAutoRecord({ snoozeUntil: Date.now() + 7 * 86400000 }); closeModal(); }
-    else if (a === 'guide-never') { guideAutoRecord({ never: true }); closeModal(); }
-    else if (a === 'guide-dismiss-hint') { try { localStorage.setItem('meal.guideHintDismissed', '1'); } catch (_) {} render(); }
     else if (a === 'menu-toggle') {
       const sid = act.dataset.store;
       if ((state.menuSearch || '').trim()) { state.menuSearchClosed.has(sid) ? state.menuSearchClosed.delete(sid) : state.menuSearchClosed.add(sid); }
@@ -1756,17 +1848,17 @@ document.addEventListener('click', async (e) => {
       openModal(`<h2>修改密碼</h2><label class="lbl">舊密碼</label><input id="pw-old" type="password" class="field"><label class="lbl">新密碼（至少 8 字元）</label><input id="pw-new" type="password" class="field"><button class="btn block" id="btn-pw-go">儲存</button><button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
       $('#btn-pw-go').onclick = async () => { try { const r = await api('changePassword', { oldPassword: $('#pw-old').value, newPassword: $('#pw-new').value }); setToken(r.token); state.user = r.user; toast('密碼已修改。'); closeModal(); render(); } catch (err) { toast(err.message); } };
     }
-    else if (a === 'logout') { await api('logout').catch(() => {}); setToken(''); state.user = null; state.boot = null; renderLogin(); }
+    else if (a === 'logout') { await api('logout').catch(() => {}); setToken(''); state.user = null; state.boot = null; closeModal(); renderLogin(); }
     else if (a === 'push-toggle') {
       if (pushSupportState() === 'denied' || pushSupportState() === 'unsupported' || pushSupportState() === 'need-install') { openGuide('notify'); return; }
       const reg = await navigator.serviceWorker.ready;
       const existing = await reg.pushManager.getSubscription();
-      if (existing) { await api('pushUnsubscribe', { endpoint: existing.endpoint }); await existing.unsubscribe(); state.pushSubscribed = false; toast('推播已關閉。'); closeModal(); render(); }
+      if (existing) { if (!confirm('關閉通知後將無法使用訂餐通，必須重新開啟通知才能繼續。確定要關閉嗎？')) return; await api('pushUnsubscribe', { endpoint: existing.endpoint }); await existing.unsubscribe(); state.pushSubscribed = false; toast('推播已關閉。'); closeModal(); render({ scroll: 'top' }); }
       else {
         const cfg = await api('getPublicConfig');
         if (!cfg.pushConfigured) { toast('伺服器尚未設定推播金鑰，請聯絡管理員。'); return; }
         const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(cfg.vapidPublicKey) });
-        await api('pushSubscribe', { endpoint: sub.endpoint, keys: sub.toJSON().keys }); state.pushSubscribed = true; toast('推播已開啟。'); closeModal(); render();
+        await api('pushSubscribe', { endpoint: sub.endpoint, keys: sub.toJSON().keys }); state.pushSubscribed = true; toast('推播已開啟。'); closeModal(); await recheckGate();
       }
     }
     else if (a === 'export-backup') { const b = await api('adminExportBackup', { page: 0, pageSize: 500 }); const blob = new Blob([JSON.stringify(b, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'ordering-backup.json'; link.click(); URL.revokeObjectURL(url); toast('備份已下載（共 ' + Object.values(b.tables || {}).reduce((n, rows) => n + (rows?.length || 0), 0) + ' 筆資料）。'); }
@@ -1884,7 +1976,7 @@ document.addEventListener('click', async (e) => {
     else if (a === 'push-status') { const r = await api('adminGetPushStatus'); $('#push-status').innerHTML = `<p>推播金鑰：${r.configured ? '已設定' : '未設定'} · 訂閱裝置 ${esc(r.deviceCount)} 台 · 訂閱人數 ${esc(r.userCount)} 位</p>`; }
     else if (a === 'reset-all') { const c = prompt('此操作會刪除所有訂單、場次與錢包紀錄，無法復原。若確定，請輸入 RESET-ALL'); if (c !== 'RESET-ALL') { toast('已取消。'); return; } await api('adminResetAllData', { confirm: 'RESET-ALL' }); toast('已清除全部資料。'); await bootstrap(); render(); }
     else if (a === 'leave-ok' || a === 'leave-no') { await api('adminResolveLeave', { id: act.dataset.id, approve: a === 'leave-ok' }); toast(a === 'leave-ok' ? '請假已批准，當日訂單已取消退費。' : '請假已拒絕。'); await loadAdminTab('leave'); render(); }
-    else if (a === 'install-app') { if (deferredInstallPrompt) { deferredInstallPrompt.prompt(); deferredInstallPrompt = null; } else openGuide('install'); }
+    else if (a === 'install-app') { if (deferredInstallPrompt) { const p = deferredInstallPrompt; deferredInstallPrompt = null; await p.prompt(); await p.userChoice.catch(() => {}); toast('若已安裝，請從桌面「訂餐通」圖示重新開啟。'); await recheckGate(); } else openGuide('install'); }
     else if (a === 'cal-prev' || a === 'cal-next') {
       const d = new Date(state.calMonth + '-01T00:00:00Z'); d.setUTCMonth(d.getUTCMonth() + (a === 'cal-next' ? 1 : -1));
       state.calMonth = d.toISOString().slice(0, 7); state.calDate = null; await navigate('calendar');
@@ -2073,7 +2165,9 @@ async function startScanner() {
 /* ---------- 啟動 ---------- */
 // PWA 安裝提示：攔截 beforeinstallprompt，設定頁才顯示安裝按鈕
 let deferredInstallPrompt = null;
-window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstallPrompt = e; const b = $('#btn-install-app'); if (b) b.style.display = ''; });
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstallPrompt = e; const b = $('#btn-install-app'); if (b) b.style.display = ''; if (gateBlocked()) render(); });
+window.addEventListener('appinstalled', () => { deferredInstallPrompt = null; recheckGate(); });
+window.addEventListener('focus', () => { if (state.user && !state.user.mustChangePassword) recheckGate(); });
 document.addEventListener('change', async (e) => {
   const sel = e.target.closest('[data-role-select]');
   if (!sel) return;
@@ -2092,12 +2186,12 @@ document.addEventListener('input', (e) => {
     render(); // render 會保留捲軸、焦點與游標位置
   }, 150);
 });
-document.addEventListener('visibilitychange', async () => { if (!document.hidden && state.user) { await bootstrap().catch(() => {}); render(); } });
+document.addEventListener('visibilitychange', async () => { if (!document.hidden && state.user && !state.user.mustChangePassword) { await recheckGate(); if (!gateBlocked()) { await bootstrap().catch(() => {}); render(); } } });
 (async function init() {
   try { state.config = await api('getPublicConfig'); } catch (e) { $('#app').innerHTML = `<div class="main"><div class="card"><h2>無法連線</h2><p class="muted">後端 API 目前無法連線（${esc(e.message)}）。</p><button class="btn block" onclick="location.reload()">重新連線</button></div></div>`; return; }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   if (state.token) {
-    try { await bootstrap(); await navigate('order'); maybeAutoGuide(); return; } catch { setToken(''); }
+    try { await refreshPushState(); await bootstrap(); await navigate('order'); return; } catch { setToken(''); }
   }
   renderLogin();
 })();

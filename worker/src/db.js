@@ -44,11 +44,11 @@ export function publicUser(u) {
   if (!u) return null;
   return {
     id: u.id, name: u.student_name, studentName: u.student_name, studentNo: u.student_no,
-    seatNo: u.seat_no, email: u.email || '', role: u.role,
+    seatNo: u.seat_no, email: u.email || '', role: (u.is_officer && u.role === 'Student') ? 'Officer' : u.role,
     walletBalance: Math.round(Number(u.wallet_balance_cents || 0)) / 100,
     walletBalanceCents: Number(u.wallet_balance_cents || 0),
     mustChangePassword: Boolean(u.must_change_password), isDisabled: Boolean(u.is_disabled),
-    dutyExempt: Boolean(u.duty_exempt),
+    dutyExempt: Boolean(u.duty_exempt), tempAdminAuthorized: Boolean(u.temp_admin_authorized),
   };
 }
 export function orderItems(order) {

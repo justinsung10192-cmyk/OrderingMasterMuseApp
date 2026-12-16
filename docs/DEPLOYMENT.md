@@ -296,3 +296,34 @@
   toast 加 `pointer-events:none` 不擋點擊。
 - 本機測試：validate 171/171、security 46/46、靜態測試 PASS。
 - 部署與改善後量測見 GitHub commit 與回報；iPhone 真機仍待使用者實測。
+
+## 強制釘選/通知門檻 + 幹部/臨時管理員（2026-12-16，sw v19）
+
+- **硬性門檻**：登入與首次設定可完成；之後必須同時「從桌面圖示開啟（standalone）」
+  且「通知已開啟並訂閱推播」，否則全屏阻擋頁（無稍後/不要再提醒/不用了），
+  逐項顯示完成狀態、裝置教學、立即安裝（beforeinstallprompt 時）、開啟通知、
+  重新檢查、登出。管理員與幹部同樣適用。visibilitychange/focus/重新檢查自動更新。
+- **後端強制**：主要寫入操作在帳號無任何 push 訂閱時回 `PUSH_REQUIRED`（403），
+  前端導回阻擋頁；登入、首次設定、推播訂閱/取消、公開設定、登出、bootstrap 與
+  唯讀查詢豁免，避免鎖死無法自救。standalone 無法由後端驗證，僅前端判定；
+  後端檢查的是帳號任一裝置有訂閱，本機裝置狀態由前端門檻把關。Cron 不受影響。
+- **幹部（Officer）**：保留學生功能，另有唯讀「幹部」分頁查當日訂單明細/品項整理/
+  備註選項/付款取餐狀態（`officerGetTodayOrders`，後端固定今日、不回錢包總額與
+  未繳名單）；所有管理操作後端拒絕。
+- **臨時管理員**：管理員在帳號頁指定授權幹部（`adminSetTempAdminAuthorized`，audit）。
+  週一至週五（放假日依 holidays 表不啟動）若當天 00:00–10:00 無任何 Admin 活動
+  （登入或任一已驗證 API，含唯讀，記錄於 `admin_activity_days`），授權幹部
+  10:00–14:00 自動取得臨時管理員；啟動後 Admin 上線不提前收回，14:00 自動失效。
+  可日常管理（核銷/結帳/場次/菜單等），不可改角色/授權名單、建/刪/停用帳號、
+  重設密碼、清除全部/還原/匯出備份、改 AI 金鑰與系統設定。操作 audit 另記
+  `tempAdminAction`；啟動/失效 audit 並推播授權幹部與管理員（每小時 Cron 與
+  API 請求皆會評估）。狀態顯示於幹部頁/設定頁/管理員帳號頁（含最後管理員活動）。
+- **Migration 0006**：users 加 `temp_admin_authorized`/`is_officer` 欄位（D1 不允許
+  關閉 FK 強制、正式環境無法重建 users 改 role CHECK，幹部以 is_officer 旗標表示、
+  role 維持 Student、程式層有效角色 Officer），新增
+  `admin_activity_days`/`temp_admin_grants`。部署順序 migration 先於 Worker；
+  production 無 d1_migrations 表，不用 `wrangler migrations apply --remote`。
+- 測試：test-push-gate（四組合/denied/need-install）、test-officer-temp-admin
+  （時鐘邊界 09:59/10:00/13:59/14:00、週末/放假/管理員已使用、幹部唯讀邊界、
+  臨時管理員日常可/敏感不可、失效被擋、audit 標記）、validate/security/exception/
+  靜態測試。iPhone 真機釘選/通知/推播送達仍待使用者實測。

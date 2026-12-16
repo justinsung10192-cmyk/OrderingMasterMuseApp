@@ -3,7 +3,8 @@
 // 權限模型：PUBLIC 動作不需登入；ADMIN 動作需 Admin；Teacher 僅能用行事曆與個人設定。
 // CORS：只允許 ALLOWED_ORIGINS（環境變數，以逗號分隔）；未設定時不回 Access-Control-Allow-Origin。
 import { AppError, appError, jsonResponse, corsHeaders, taipeiDateString, taipeiLocalToMs, weekLabelOf } from './lib.js';
-import { qOne, qAll, qRun, getSetting, setSetting } from './db.js';
+import { qOne, qAll, qRun, getSetting, setSetting, audit } from './db.js';
+import { recordAdminActivity, evaluateTempAdmin, isTempAdminUser, TEMP_ADMIN_FORBIDDEN } from './roles.js';
 import { validateSession } from './auth.js';
 import { coreActions } from './handlers-core.js';
 import { adminActions } from './handlers-admin.js';
@@ -34,8 +35,30 @@ const ADMIN = new Set([
   'adminEditOrder', 'adminExportBackup', 'adminSetDutyExempt', 'adminSetDuty', 'adminClearDuty',
   'adminRestoreBackup', 'adminBroadcast', 'adminGetPushStatus', 'calendarLogs', 'aiGetSettings',
   'aiSaveSettings', 'lunchCrawlVendors', 'lunchCrawlMenu', 'adminGetTreatSessions', 'adminListLeave', 'adminResolveLeave',
-  'adminDeleteRecommendation', 'adminAddChangelog', 'adminDeleteChangelog',
+  'adminDeleteRecommendation', 'adminAddChangelog', 'adminDeleteChangelog', 'adminSetTempAdminAuthorized',
 ]);
+
+// 硬性門檻（後端強制）：未開啟通知（帳號無任何有效推播訂閱）者不得執行主要寫入操作。
+// 豁免：登入/首次設定/公開設定/登出/bootstrap 與唯讀查詢/推播訂閱與取消/個人帳號設定，
+// 避免鎖死無法自救。standalone（是否從桌面圖示開啟）無法由後端驗證，由前端門檻把關。
+// Cron 為系統內部工作，不經此路由，不受影響。
+const PUSH_GATE_EXEMPT = new Set([
+  'getPublicConfig', 'login', 'completeSetup', 'logout', 'getBootstrap', 'getMe',
+  'pushSubscribe', 'pushUnsubscribe', 'updateProfile', 'changePassword',
+  // 唯讀查詢
+  'getSession', 'getVotes', 'getWalletHistory', 'debtList', 'calendarList', 'calendarLogs',
+  'listLeave', 'listRecommendations', 'getChangelog', 'getAnnualReport',
+  'adminGetWeekSchedule', 'adminCatalog', 'adminGetDashboard', 'adminGetDaySummary',
+  'adminGetActivityLog', 'adminListUsers', 'adminGetSettings', 'adminGetOverdueList',
+  'adminGetDailyMenus', 'adminGetTreatSessions', 'adminListLeave', 'adminGetPushStatus',
+  'adminPreviewSettleAll', 'adminPreviewSettleWeek', 'adminResolvePin', 'adminResolveSeat',
+  'officerGetTodayOrders', 'getTempAdminStatus',
+  'adminResolveVerification', 'aiGetSettings',
+]);
+async function requirePushSubscription(db, user) {
+  const row = await qOne(db, 'SELECT id FROM push_subscriptions WHERE user_id = ? LIMIT 1', [user.id]);
+  if (!row) throw appError('PUSH_REQUIRED', '請先釘選到桌面並開啟通知，才能使用訂餐通。', 403);
+}
 
 export default {
   async fetch(req, env, ctx) {
@@ -67,15 +90,36 @@ export default {
       if (!PUBLIC.has(action)) {
         context.user = await validateSession(env.DB, token);
         context.classId = context.user.class_id || 'demo';
-        if (ADMIN.has(action) && context.user.role !== 'Admin' && !(context.user.role === 'Teacher' && action === 'calendarLogs')) throw appError('FORBIDDEN', '需要管理員權限。', 403);
+        if (context.user.role === 'Admin') await recordAdminActivity(env.DB, context.classId, context.user.id);
+        // 臨時管理員評估（幹部授權人/管理員）：啟動/失效 audit 與推播在此觸發
+        context.tempAdmin = null; context.isTempAdmin = false;
+        if (context.user.role === 'Admin' || context.user.role === 'Officer') {
+          context.tempAdmin = await evaluateTempAdmin(env.DB, env, context.classId).catch(() => null);
+          context.isTempAdmin = isTempAdminUser(context.user, context.tempAdmin);
+        }
+        const effectiveAdmin = context.user.role === 'Admin' || context.isTempAdmin;
+        if (context.isTempAdmin && TEMP_ADMIN_FORBIDDEN.has(action)) {
+          throw appError('FORBIDDEN', '臨時管理員不可執行此操作（權限/帳號刪除/清除還原/敏感設定僅限管理員）。', 403);
+        }
+        if ((action === 'officerGetTodayOrders' || action === 'getTempAdminStatus')
+          && !['Officer', 'Admin'].includes(context.user.role)) {
+          throw appError('FORBIDDEN', '僅幹部與管理員可查閱。', 403);
+        }
+        if (ADMIN.has(action) && !effectiveAdmin && !(context.user.role === 'Teacher' && action === 'calendarLogs')) throw appError('FORBIDDEN', '需要管理員權限。', 403);
         if (context.user.role === 'Teacher' && !TEACHER_ALLOWED.has(action)) throw appError('FORBIDDEN', '師長帳號僅能使用行事曆與個人設定。', 403);
         // 首次設定未完成者：除完成設定相關動作外，一律擋下（舊系統只在 completeSetup 檢查，
         // 但 getBootstrap 等動作會讓未改密碼者繼續使用；新版在路由層統一擋）
         if (context.user.must_change_password && !['completeSetup', 'logout', 'getPublicConfig'].includes(action)) {
           throw appError('MUST_CHANGE_PASSWORD', '請先完成首次設定（設定姓名與新密碼）。', 403);
         }
+        if (!context.user.must_change_password && !PUSH_GATE_EXEMPT.has(action)) {
+          await requirePushSubscription(env.DB, context.user);
+        }
       }
       const result = await HANDLERS[action](data, context);
+      if (context.isTempAdmin && !PUSH_GATE_EXEMPT.has(action)) {
+        await audit(env.DB, context.classId, context.user.id, 'tempAdminAction', 'action', action, { action, tempAdmin: true }).catch(() => {});
+      }
       return jsonResponse({ ok: true, data: result }, 200, cors);
     } catch (e) {
       if (e instanceof AppError) return jsonResponse({ ok: false, error: e.message, code: e.code }, e.status || 400, cors);
@@ -107,6 +151,11 @@ export default {
 
 async function runCron(env) {
   const db = env.DB;
+  // 臨時管理員 10:00 啟動 / 14:00 失效（audit + 推播）；每小時 Cron 觸發
+  try {
+    const clsRows = await qAll(db, 'SELECT class_id FROM classes');
+    for (const c of clsRows) await evaluateTempAdmin(db, env, c.class_id).catch(() => {});
+  } catch (_) {}
   const now = Date.now();
   const result = { startNotices: 0, cutoffReminders: 0, overdueReminders: 0, calendarReminders: 0, materialized: 0, pushConfigured: pushConfigured(env) };
   // 推播步驟（1–4）需 VAPID；未設定時跳過推播，但第 5 步固定店家補展開仍要跑

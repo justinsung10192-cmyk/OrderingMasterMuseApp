@@ -64,6 +64,8 @@ function resetTestData() {
 UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1, wallet_balance_cents=0, is_disabled=0, role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END WHERE class_id='demo' AND student_no IN ('01','02','05');
 UPDATE users SET wallet_balance_cents=0 WHERE class_id='demo';
 DELETE FROM login_attempts WHERE key LIKE 'pin:%';
+DELETE FROM login_attempts;
+DELETE FROM push_subscriptions WHERE user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
 DELETE FROM verification_records WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
 DELETE FROM votes WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
 DELETE FROM transactions WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','05'));
@@ -115,6 +117,13 @@ async function main() {
   const me = await must('getMe', {}, stu01, 'getMe');
   check('getMe 回傳正確帳號', me?.user?.studentNo === '01');
   await mustFail('completeSetup', { studentName: 'X', password: 'Xxxxxxxx1' }, stu01, '已完成設定者再次 completeSetup 被拒');
+
+  console.log('-- 硬性門檻：未開啟通知不得寫入 --');
+  await mustFail('castVote', { storeId: 'seed-store-1' }, stu01, '未訂閱推播投票被拒（PUSH_REQUIRED）', 'PUSH_REQUIRED');
+  await mustFail('adminTopUp', { userId: 'x', amount: 1 }, adminToken, '未訂閱推播管理寫入被拒（PUSH_REQUIRED）', 'PUSH_REQUIRED');
+  for (const [tk, nm] of [[adminToken, 'admin'], [stu01, 'stu01'], [stu02, 'stu02']]) {
+    await must('pushSubscribe', { endpoint: `https://push.example.test/${nm}-${TS}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, tk, `測試帳號訂閱推播（${nm}）`);
+  }
   console.log('-- 全班錢包總餘額 --');
   const usersZero = await must('adminListUsers', {}, adminToken, '清零後管理員列出帳號（含總餘額）');
   check('清零後全班總餘額為 0', usersZero?.totalWalletBalanceCents === 0 && usersZero?.totalWalletBalance === 0 && usersZero?.nonzeroWalletCount === 0, JSON.stringify({ t: usersZero?.totalWalletBalance, c: usersZero?.totalWalletBalanceCents }));

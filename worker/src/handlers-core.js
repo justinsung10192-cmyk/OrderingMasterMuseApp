@@ -11,6 +11,7 @@
 import { appError, sha256Hex, randomHex, randomDigits, uuid, nowMs, taipeiDateString, weekLabelOf, nextWeekLabel, mondayOf, weekDates, isValidWeekLabel, parseCutoff, taipeiLocalToMs, computeOrderItems, reqStr, reqInt, reqId, reqMoney, reqBool, normalizeOptions, isValidDateStr, centsToDollars } from './lib.js';
 import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, orderLines, outstandingCents, stmt } from './db.js';
 import { createSession, destroySession, bumpAuthVersion, checkLoginLock, recordLoginFail, clearLoginFails, createPassword, verifyPassword, DEFAULT_PASSWORD } from './auth.js';
+import { recordAdminActivity, evaluateTempAdmin, isTempAdminUser } from './roles.js';
 import { settleOrder, refundOrder, topUp, settleCash, withConflictRetry } from './money.js';
 import { loadAnnualReportFull, computeDynamicAnnualReportFull } from './annual-report.js';
 
@@ -137,6 +138,7 @@ export const coreActions = {
     }
     if (user.is_disabled) throw appError('DISABLED', '此帳號已停用，請聯絡管理者。', 403);
     await clearLoginFails(ctx.db, studentNo, ipHash);
+    if (user.role === 'Admin') await recordAdminActivity(ctx.db, user.class_id, user.id);
     const token = await createSession(ctx.db, user);
     return { token, user: publicUser(user) };
   },
@@ -223,8 +225,11 @@ export const coreActions = {
     // 單一查詢取場次菜單（舊系統 getBootstrap 不含菜單；場次詳情另由 getSession 取）
     const tally = {};
     for (const v of allVotes) tally[String(v.store_id)] = (tally[String(v.store_id)] || 0) + 1;
+    const tempAdmin = (user.role === 'Admin' || user.role === 'Officer')
+      ? await evaluateTempAdmin(ctx.db, ctx.env, classId).catch(() => null) : null;
     return {
-      user: publicUser(user), isAdmin: user.role === 'Admin', pureBalanceMode, announcement, annualReport,
+      user: publicUser(user), isAdmin: user.role === 'Admin' || isTempAdminUser(user, tempAdmin),
+      isTempAdmin: isTempAdminUser(user, tempAdmin), tempAdmin, pureBalanceMode, announcement, annualReport,
       sessions: sessions.map((s) => {
         const menuCount = Number(s.menu_count || 0);
         const cutoffPassed = Number(s.cutoff_at) <= nowMs();

@@ -416,3 +416,13 @@ body.modal-open{overflow:hidden}
 .item-summary-notes{margin-top:12px}
 .item-summary-notes .order-note{margin:8px 0}
 @media (max-width:520px){.item-summary{padding:14px}.item-summary-head .btn{width:100%}}
+
+/* 硬性門檻：釘選桌面 + 開啟通知 */
+.gate-main{padding-top:calc(18px + env(safe-area-inset-top,0px))}
+.gate-item{border:1.5px solid var(--line);border-radius:16px;padding:16px;margin:14px 0;background:#fff}
+.gate-item.done{border-color:#9fd3ae;background:#f2fbf4}
+.gate-item.todo{border-color:#f2c94c;background:#fffaf0}
+.gate-item-head{display:flex;align-items:center;gap:10px}
+.gate-item-head h3{margin:0}
+.gate-badge{border-radius:999px;padding:6px 12px;font-weight:900;font-size:14px;background:#fef0c7;color:#92580a;white-space:nowrap}
+.gate-item.done .gate-badge{background:var(--accent-soft);color:var(--accent)}

@@ -43,6 +43,7 @@ let adminToken = '';
   }
 }
 check('管理員已登入', !!adminToken);
+await must('pushSubscribe', { endpoint: `https://push.example.test/parity-admin-${Date.now()}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, adminToken, '測試管理員訂閱推播');
 
 // --- #57 行事曆分類 ---
 const evDate = taipeiToday(3);

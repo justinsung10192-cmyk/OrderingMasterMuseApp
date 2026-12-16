@@ -14,6 +14,7 @@ import { bumpAuthVersion, defaultPasswordCredentials, createPassword } from './a
 import { refundOrder, withConflictRetry } from './money.js';
 import { coreActions } from './handlers-core.js';
 import { sendPushToClass, pushConfigured } from './push.js';
+import { evaluateTempAdmin } from './roles.js';
 
 function money(c) { return Math.round(Number(c || 0)) / 100; }
 
@@ -37,7 +38,7 @@ async function walletTotals(db, classId) {
 const RESTORE_TABLES = ['classes', 'users', 'user_annual_reports', 'stores', 'menu_items', 'sessions', 'orders', 'transactions', 'verification_records', 'votes', 'holidays', 'recurring_menu', 'app_settings', 'calendar_events', 'calendar_event_logs', 'custom_debts', 'leave_requests', 'menu_recommendations', 'duty_assignments', 'changelog'];
 const RESTORE_COLUMNS = {
   classes: ['id', 'class_id', 'name', 'pure_balance_mode', 'overdue_remind_hours', 'votes_per_week', 'settlement_cutoff', 'created_at', 'updated_at'],
-  users: ['id', 'class_id', 'student_no', 'seat_no', 'student_name', 'email', 'role', 'wallet_balance_cents', 'is_disabled', 'must_change_password', 'duty_exempt', 'auth_version', 'legacy_id', 'created_at', 'updated_at'],
+  users: ['id', 'class_id', 'student_no', 'seat_no', 'student_name', 'email', 'role', 'wallet_balance_cents', 'is_disabled', 'must_change_password', 'duty_exempt', 'temp_admin_authorized', 'is_officer', 'auth_version', 'legacy_id', 'created_at', 'updated_at'],
   user_annual_reports: ['id', 'class_id', 'user_id', 'year', 'stats_json', 'generated_at', 'created_at', 'updated_at'],
   stores: ['id', 'class_id', 'name', 'sort_order', 'is_active', 'is_deleted', 'legacy_id', 'created_at', 'updated_at'],
   menu_items: ['id', 'class_id', 'store_id', 'name', 'dish', 'price_cents', 'options_json', 'menu_date', 'is_vegetarian', 'is_active', 'is_deleted', 'sort_order', 'legacy_id', 'created_at', 'updated_at'],
@@ -666,15 +667,42 @@ export const adminActions = {
     };
   },
   async adminListUsers(_data, ctx) {
-    const users = await qAll(ctx.db, 'SELECT * FROM users WHERE class_id = ? ORDER BY seat_no ASC', [ctx.classId]);
-    const totals = await walletTotals(ctx.db, ctx.classId);
-    return { adminCount: users.filter((u) => u.role === 'Admin' && !u.is_disabled).length, ...totals, users: users.map(publicUser) };
+    const [users, totals, tempAdmin] = await Promise.all([
+      qAll(ctx.db, 'SELECT * FROM users WHERE class_id = ? ORDER BY seat_no ASC', [ctx.classId]),
+      walletTotals(ctx.db, ctx.classId),
+      evaluateTempAdmin(ctx.db, ctx.env, ctx.classId).catch(() => null),
+    ]);
+    return { adminCount: users.filter((u) => u.role === 'Admin' && !u.is_disabled).length, ...totals, tempAdmin, users: users.map(publicUser) };
+  },
+  // 幹部唯讀：僅當日訂單（明細/品項整理/備註選項/付款取餐狀態），不含錢包總額與未繳名單
+  async officerGetTodayOrders(_data, ctx) {
+    const date = taipeiDateString();
+    const summary = await loadDaySummary(ctx.db, ctx.classId, date);
+    return {
+      date: summary.date, sessions: summary.sessions, totalOrders: summary.totalOrders,
+      totalAmount: summary.totalAmount, paidAmount: summary.paidAmount,
+      outstandingAmount: summary.outstandingAmount, pickedUp: summary.pickedUp,
+      byStore: summary.byStore, itemSummary: summary.itemSummary, orders: summary.orders,
+      tempAdmin: await evaluateTempAdmin(ctx.db, ctx.env, ctx.classId).catch(() => null),
+    };
+  },
+  async getTempAdminStatus(_data, ctx) {
+    return { tempAdmin: ctx.tempAdmin || await evaluateTempAdmin(ctx.db, ctx.env, ctx.classId), isTempAdmin: Boolean(ctx.isTempAdmin), role: ctx.user.role, authorized: Boolean(ctx.user.temp_admin_authorized) };
+  },
+  async adminSetTempAdminAuthorized(data, ctx) {
+    const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
+    if (!target) throw appError('NOT_FOUND', '找不到使用者。');
+    const authorized = reqBool(data.authorized, false, '臨時管理員授權');
+    if (authorized && target.role !== 'Officer' && !target.is_officer) throw appError('INVALID_INPUT', '臨時管理員授權人限幹部，請先把角色設為幹部。');
+    await qRun(ctx.db, 'UPDATE users SET temp_admin_authorized = ?, updated_at = ? WHERE id = ?', [authorized ? 1 : 0, nowMs(), target.id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetTempAdminAuthorized', 'user', target.id, { authorized });
+    return { ok: true, userId: target.id, authorized };
   },
   async adminCreateUser(data, ctx) {
     const studentNo = reqStr(data.studentNo, 30);
     const seatNo = reqStr(data.seatNo || studentNo, 30);
     const studentName = reqStr(data.studentName, 24);
-    const role = data.role === 'Admin' ? 'Admin' : data.role === 'Teacher' ? 'Teacher' : 'Student';
+    const role = ['Admin', 'Teacher', 'Officer'].includes(data.role) ? data.role : 'Student';
     if (!/^\d{1,30}$/.test(studentNo) || !/^\d{1,30}$/.test(seatNo)) throw appError('INVALID_INPUT', '座號/學號格式不正確。');
     if (!studentName) throw appError('INVALID_INPUT', '請填寫姓名。');
     const password = String(data.password || '');
@@ -683,8 +711,8 @@ export const adminActions = {
     if (dup) throw appError('DUPLICATE', '此座號／學號已存在。', 409);
     const id = uuid();
     const { salt, hash } = await createPassword(password);
-    await qRun(ctx.db, 'INSERT INTO users (id, class_id, student_no, seat_no, student_name, email, password_hash, salt, role, wallet_balance_cents, is_disabled, must_change_password, duty_exempt, auth_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)',
-      [id, ctx.classId, studentNo, seatNo, studentName, reqStr(data.email || '', 100), hash, salt, role, nowMs(), nowMs()]);
+    await qRun(ctx.db, 'INSERT INTO users (id, class_id, student_no, seat_no, student_name, email, password_hash, salt, role, is_officer, wallet_balance_cents, is_disabled, must_change_password, duty_exempt, auth_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)',
+      [id, ctx.classId, studentNo, seatNo, studentName, reqStr(data.email || '', 100), hash, salt, role === 'Officer' ? 'Student' : role, role === 'Officer' ? 1 : 0, nowMs(), nowMs()]);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminCreateUser', 'user', id, { studentNo, role });
     const fresh = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ?', [id]);
     return { ok: true, user: publicUser(fresh) };
@@ -725,12 +753,13 @@ export const adminActions = {
   async adminSetRole(data, ctx) {
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
-    const role = data.role === 'Admin' ? 'Admin' : data.role === 'Teacher' ? 'Teacher' : 'Student';
+    const role = ['Admin', 'Teacher', 'Officer'].includes(data.role) ? data.role : 'Student';
     // 最後管理員保護寫進同一句 UPDATE（check-then-act 併發可降到零管理員）
-    const res = await qRun(ctx.db, `UPDATE users SET role = ?, updated_at = ? WHERE id = ?
+    const dbRole = role === 'Officer' ? 'Student' : role;
+    const res = await qRun(ctx.db, `UPDATE users SET role = ?, is_officer = ?, temp_admin_authorized = CASE WHEN ? = 'Officer' THEN temp_admin_authorized ELSE 0 END, updated_at = ? WHERE id = ?
       AND NOT (role = 'Admin' AND ? != 'Admin' AND is_disabled = 0
         AND (SELECT COUNT(*) FROM users WHERE class_id = ? AND role = 'Admin' AND is_disabled = 0) <= 1)`,
-      [role, nowMs(), target.id, role, ctx.classId]);
+      [dbRole, role === 'Officer' ? 1 : 0, role, nowMs(), target.id, role, ctx.classId]);
     if (!res.meta?.changes) throw appError('FORBIDDEN', '至少需保留一位管理員。');
     await bumpAuthVersion(ctx.db, target.id);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetRole', 'user', target.id, { role });
@@ -794,7 +823,7 @@ export const adminActions = {
   async adminResetAllData(data, ctx) {
     if (data.confirm !== 'RESET-ALL') throw appError('INVALID_INPUT', '請傳入 confirm=RESET-ALL 以確認清除全部資料。');
     // 刪除順序子表先行（migration 0004 起 FK 強制執行，父表先刪會被 RESTRICT 擋下）
-    const tables = ['user_annual_reports', 'transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog'];
+    const tables = ['user_annual_reports', 'transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog', 'admin_activity_days', 'temp_admin_grants'];
     // 單一 batch 原子清除（中途失敗整批 rollback，不留半套資料）
     await ctx.db.batch([
       ...tables.map((t) => stmt(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId])),
