@@ -9,7 +9,7 @@
 //   訂單呈現——users 表無 is_deleted 欄位，故以 is_disabled=1 + student_name 標記呈現，訂單保留）。
 // - 全部管理員寫入操作寫 audit_log（舊系統只有行事曆 log）。
 import { appError, uuid, nowMs, taipeiDateString, weekLabelOf, currentWeekLabel, nextWeekLabel, weekDates, isValidWeekLabel, cutoffMsForDate, taipeiLocalToMs, weekdayName, reqStr, reqInt, reqId, reqMoney, reqBool, reqTime, normalizeOptions, isValidDateStr } from './lib.js';
-import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, effectiveRole, publicOrder, orderItems, orderLines, outstandingCents, stmt } from './db.js';
+import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, effectiveRole, publicOrder, orderItems, orderLines, normalizeOptionSnapshot, outstandingCents, stmt } from './db.js';
 import { bumpAuthVersion, defaultPasswordCredentials, createPassword } from './auth.js';
 import { refundOrder, withConflictRetry } from './money.js';
 import { coreActions } from './handlers-core.js';
@@ -109,13 +109,57 @@ async function computeDuty(db, classId, date) {
   return out;
 }
 
-async function loadDaySummary(db, classId, date) {
-  const [sessions, orders, users, stores] = await Promise.all([
+export async function loadDaySummary(db, classId, date) {
+  const [sessions, orders, users, stores, menuItems] = await Promise.all([
     qAll(db, 'SELECT * FROM sessions WHERE class_id = ? AND order_date = ? AND is_deleted = 0 ORDER BY cutoff_at ASC', [classId, date]),
     qAll(db, 'SELECT o.* FROM orders o JOIN sessions s ON s.id = o.session_id WHERE s.class_id = ? AND s.order_date = ? AND s.is_deleted = 0 AND o.is_deleted = 0', [classId, date]),
     qAll(db, 'SELECT id, seat_no, student_no, student_name FROM users WHERE class_id = ?', [classId]),
     qAll(db, 'SELECT * FROM stores WHERE class_id = ?', [classId]),
+    // 菜單選項定義：補齊舊訂單快照缺失的選項群組（如「大」→「大小：大」），
+    // 讓同一選項不同快照格式聚合為一列（2026-12-17 蝦米便當 ×17＋×3 重複列）。
+    qAll(db, `SELECT mi.id, mi.store_id, mi.name, mi.options_json FROM menu_items mi
+      JOIN sessions s ON s.store_id = mi.store_id AND s.class_id = mi.class_id
+      WHERE mi.class_id = ? AND s.order_date = ? AND s.is_deleted = 0
+      GROUP BY mi.id`, [classId, date]),
   ]);
+  // 選項群組推斷表：品項鍵（itemId 或 店+品名）+ 選項名 + 加價 → 唯一群組。
+  // 來源：菜單定義優先，其次同日其他訂單快照中已有群組的同選項。
+  const optionGroupHints = new Map();
+  const addGroupHint = (itemKeys, op) => {
+    if (!op.group || !op.name) return;
+    for (const k of itemKeys) {
+      const key = `${k}\u0000${op.name}\u0000${op.priceCents}`;
+      if (!optionGroupHints.has(key)) optionGroupHints.set(key, new Set());
+      optionGroupHints.get(key).add(op.group);
+    }
+  };
+  for (const m of menuItems) {
+    let defs = [];
+    try { defs = JSON.parse(m.options_json || '[]'); } catch { defs = []; }
+    for (const d of defs) addGroupHint([`id:${m.id}`, `name:${m.store_id}:${m.name}`], normalizeOptionSnapshot(d));
+  }
+  const sessionStoreById = new Map(sessions.map((s) => [s.id, s.store_id]));
+  for (const o of orders) {
+    const storeId = sessionStoreById.get(o.session_id) || '';
+    for (const i of orderItems(o)) {
+      const keys = [i.itemId ? `id:${i.itemId}` : '', `name:${storeId}:${i.itemName || i.name || ''}`].filter(Boolean);
+      for (const op of i.options || []) addGroupHint(keys, normalizeOptionSnapshot(op));
+    }
+  }
+  const normalizeDayOptions = (storeId, item, rawOptions) => (rawOptions || [])
+    .map((op) => {
+      const n = normalizeOptionSnapshot(op);
+      if (!n.group && n.name) {
+        const keys = [item.itemId ? `id:${item.itemId}` : '', `name:${storeId}:${item.itemName || item.name || ''}`].filter(Boolean);
+        for (const k of keys) {
+          const groups = optionGroupHints.get(`${k}\u0000${n.name}\u0000${n.priceCents}`);
+          if (groups && groups.size === 1) { n.group = [...groups][0]; break; }
+        }
+      }
+      return n;
+    })
+    .filter((op) => op.name)
+    .sort((a, b) => `${a.group}:${a.name}:${a.priceCents}`.localeCompare(`${b.group}:${b.name}:${b.priceCents}`, 'zh-Hant'));
   const userById = new Map(users.map((u) => [u.id, u]));
   const storeById = new Map(stores.map((s) => [s.id, s]));
   let totalCents = 0, paidCents = 0, orderCount = 0, pickedUp = 0, treatCoveredCents = 0;
@@ -150,12 +194,11 @@ async function loadDaySummary(db, classId, date) {
       if (!quantity) continue;
       const unitPriceCents = Math.round(Number(i.unitPriceCents ?? Math.round(Number(i.unitPrice || 0) * 100)));
       const lineTotalCents = Math.round(Number(i.lineTotalCents ?? unitPriceCents * quantity));
-      const options = (i.options || []).filter((op) => op?.name).map((op) => ({
-        name: String(op.name), group: String(op.group || ''),
-        priceCents: Math.round(Number(op.priceCents ?? Math.round(Number(op.price || 0) * 100))),
-      })).sort((a, b) => `${a.group}:${a.name}:${a.priceCents}`.localeCompare(`${b.group}:${b.name}:${b.priceCents}`, 'zh-Hant'));
-      const name = String(i.itemName || i.name || '未命名品項');
-      const key = JSON.stringify([i.itemId || '', name, unitPriceCents, options]);
+      const options = normalizeDayOptions(storeId, i, i.options);
+      const name = String(i.itemName || i.name || '未命名品項').trim();
+      // 不以 itemId 分列：同店同品名、同單價、同選項組合（正規化後）即同一列，
+      // 避免菜單重建/快照格式不一造成 ×17＋×3 這種重複列。
+      const key = JSON.stringify([name, unitPriceCents, options]);
       const item = group.items.get(key) || { itemId: i.itemId || '', name, quantity: 0, unitPriceCents, subtotalCents: 0, options };
       item.quantity += quantity;
       item.subtotalCents += lineTotalCents;
@@ -165,9 +208,17 @@ async function loadDaySummary(db, classId, date) {
     const note = String(o.note || '').trim();
     if (note) group.notes.push({
       seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', note,
-      items: rawItems.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || i.name || '未命名品項'}${(i.options || []).length ? `（${i.options.map((op) => op.name).join('、')}）` : ''}`).join('、'),
+      items: rawItems.map((i) => {
+        const opts = normalizeDayOptions(storeId, i, i.options);
+        return `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || i.name || '未命名品項'}${opts.length ? `（${opts.map((op) => `${op.group ? op.group + '：' : ''}${op.name}`).join('、')}）` : ''}`;
+      }).join('、'),
     });
-    return { orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || date, storeName, seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', itemName: rawItems.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、'), lines: orderLines(o), note: o.note || '', totalPrice: money(o.total_cents), treatCovered: money(o.treat_covered_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
+    const lines = orderLines(o).map((l, idx) => ({
+      ...l,
+      options: normalizeDayOptions(storeId, rawItems[idx] || {}, rawItems[idx]?.options)
+        .map((op) => ({ name: op.name, group: op.group, price: op.priceCents / 100 })),
+    }));
+    return { orderId: o.id, sessionId: o.session_id, orderDate: s?.order_date || date, storeName, seatNo: u?.seat_no || '', studentName: u?.student_name || '已刪除帳號', itemName: rawItems.map((i) => `${Number(i.quantity) > 1 ? `${Number(i.quantity)}×` : ''}${i.itemName || ''}`).join('、'), lines, note: o.note || '', totalPrice: money(o.total_cents), treatCovered: money(o.treat_covered_cents), outstandingAmount: money(outstandingCents(o)), paymentStatus: o.payment_status, pickupStatus: o.pickup_status };
   });
   const itemSummaryStores = [...itemSummaryByStore.values()]
     .sort((a, b) => a.rank - b.rank || a.storeName.localeCompare(b.storeName, 'zh-Hant'))
@@ -234,6 +285,10 @@ async function sessionWarnings(db, classId, store, orderDate, cutoffMs) {
   if (!menuCount) warnings.push({ code: 'MENU_EMPTY', message: `「${store.name}」在 ${orderDate} 沒有可用品項，學生點入會看到空菜單。請先設定一般菜單或該日每日菜單。` });
   if (holiday) warnings.push({ code: 'HOLIDAY', message: `${orderDate} 已標記放假；既有／新增場次不會自動關閉。` });
   if (cutoffMs <= nowMs()) warnings.push({ code: 'CUTOFF_PASSED', message: '截止時間已過，學生將無法下單或改單。' });
+  // 跨日截止允許（前一天晚上/延後），但與訂餐日差距過大提醒管理員確認（不硬擋）
+  const cutoffDate = taipeiDateString(cutoffMs);
+  const dayGap = Math.round((Date.parse(cutoffDate + 'T00:00:00Z') - Date.parse(orderDate + 'T00:00:00Z')) / 86400000);
+  if (dayGap > 3 || dayGap < -7) warnings.push({ code: 'CUTOFF_FAR', message: `截止日期 ${cutoffDate} 與訂餐日 ${orderDate} 相差 ${Math.abs(dayGap)} 天，請確認不是選錯日期。` });
   return { menuCount, isHoliday: Boolean(holiday), warnings };
 }
 function sessionStatus(row, { menuCount = null, isHoliday = false } = {}) {
@@ -333,8 +388,8 @@ export const adminActions = {
     if (data.sessionId && !existing) throw appError('NOT_FOUND', '場次不存在或已刪除。');
     if (!existing && orderDate < taipeiDateString()) throw appError('INVALID_INPUT', '新增場次的訂餐日期不可為過去日期。');
     const cutoffMs = cutoffMsForDate(orderDate, data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
-    if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止時間（HH:mm）。');
-    if (taipeiDateString(cutoffMs) !== orderDate) throw appError('INVALID_INPUT', '截止時間須在訂餐日當天。');
+    if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止日期與時間。');
+    // 截止可跨日：前一天晚上、訂餐日當天或延後皆可（2026-12-17），差距過大只警告不擋。
     const isTreat = reqBool(data.isTreat, false, '請客設定');
     const treatCapCents = isTreat ? reqMoney(data.treatCap, { name: '請客金額上限' }) : 0;
     const weekLabel = weekLabelOf(orderDate);
@@ -390,7 +445,7 @@ export const adminActions = {
     const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
     if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
     const cutoffMs = cutoffMsForDate(session.order_date, data.cutoffTime === undefined || data.cutoffTime === null || data.cutoffTime === '' ? '10:00' : data.cutoffTime);
-    if (!cutoffMs || taipeiDateString(cutoffMs) !== session.order_date) throw appError('INVALID_INPUT', '請選擇訂餐日當天的截止時間（HH:mm）。');
+    if (!cutoffMs) throw appError('INVALID_INPUT', '請選擇截止日期與時間。');
     if (cutoffMs <= nowMs() && !reqBool(data.confirmPastCutoff, false, '截止已過確認')) throw appError('CONFIRM_REQUIRED', '截止時間已過，學生將無法下單或改單。確定要設定嗎？', 409);
     await qRun(ctx.db, 'UPDATE sessions SET cutoff_at = ?, cutoff_iso = ?, week_label = ?, cutoff_reminder_sent = 0, updated_at = ? WHERE id = ? AND is_deleted = 0', [cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(session.order_date), nowMs(), session.id]);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminUpdateSessionCutoff', 'session', session.id, { orderDate: session.order_date, cutoffMs });
@@ -401,10 +456,9 @@ export const adminActions = {
     if (!session) throw appError('NOT_FOUND', '場次不存在或已刪除。');
     const newDate = reqStr(data.orderDate, 10);
     if (!isValidDateStr(newDate)) throw appError('INVALID_INPUT', '請選擇訂餐日期。');
-    const prev = new Date(Number(session.cutoff_at));
-    const hh = String((prev.getUTCHours() + 8) % 24).padStart(2, '0');
-    const mm = String(prev.getUTCMinutes()).padStart(2, '0');
-    const newCutoff = taipeiLocalToMs(newDate, `${hh}:${mm}`);
+    // 搬移保留截止與訂餐日的相對偏移（如前一天 21:00 截止，搬移後仍為新日期前一天 21:00）
+    const dayShiftMs = Date.parse(newDate + 'T00:00:00Z') - Date.parse(session.order_date + 'T00:00:00Z');
+    const newCutoff = Number(session.cutoff_at) + dayShiftMs;
     if (newCutoff <= nowMs()) throw appError('INVALID_INPUT', '搬移後的截止時間已過，請選未來的日期。');
     const duplicate = await qOne(ctx.db, 'SELECT id FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? AND is_deleted = 0 AND id <> ? LIMIT 1', [ctx.classId, session.store_id, newDate, session.id]);
     if (duplicate && !reqBool(data.allowDuplicate, false, '重複場次確認')) throw appError('DUPLICATE_SESSION', `該店家在 ${newDate} 已有場次。若確定仍要搬移，請再次確認。`, 409);

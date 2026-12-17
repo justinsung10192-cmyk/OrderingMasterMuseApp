@@ -63,7 +63,7 @@ const renderCtx = {
   fmtTaipeiTime: () => '',
   tempAdminStatusHtml: () => '',
   weekdayName: (d) => ['週日','週一','週二','週三','週四','週五','週六'][new Date(d + 'T00:00:00Z').getUTCDay()],
-  formatTaipeiHHmm: () => '10:00',
+  formatTaipeiHHmm: () => '10:00', formatCutoffLabel: () => '10:00',
   taipeiToday: () => '2026-12-13',
   weekDates: ctx.weekDates,
   formatTaipeiDateTime: () => '2026/12/13 10:00',

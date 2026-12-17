@@ -5,7 +5,7 @@ const root = new URL('..', import.meta.url).pathname;
 const app = fs.readFileSync(root + 'frontend/app.js', 'utf8');
 const css = fs.readFileSync(root + 'frontend/styles.css', 'utf8');
 const admin = fs.readFileSync(root + 'worker/src/handlers-admin.js', 'utf8');
-const start = app.indexOf('function itemSummaryHtml');
+const start = app.indexOf('function normalizeOptionDisplay');
 const end = app.indexOf('\nconst state = {', start);
 assert(start >= 0 && end > start, '找不到品項整理函式');
 const ctx = {
@@ -43,8 +43,40 @@ assert(text.includes('備註：') && text.includes('不要香菜') && text.inclu
 const empty = ctx.itemSummaryHtml({ date: '2026-12-15', itemSummary: { date: '2026-12-15', orderCount: 0, stores: [] } });
 assert(empty.includes('尚無訂單'), '空狀態');
 // 後端聚合：全部訂單、選項簽名分組、請客與差額欄位
-for (const t of ['itemSummaryByStore', 'JSON.stringify([i.itemId', 'treatCoveredCents', 'differenceCents', 'itemSummary: {']) assert(admin.includes(t), `後端缺少 ${t}`);
+for (const t of ['itemSummaryByStore', 'JSON.stringify([name, unitPriceCents, options])', 'treatCoveredCents', 'differenceCents', 'itemSummary: {']) assert(admin.includes(t), `後端缺少 ${t}`);
 assert(app.includes('dashboardOrdersExpanded') && app.includes('顯示全部'), '明細可展開全部');
 assert(!app.includes('(d.orders || []).slice(0, 30).map'), '明細不可固定只顯示 30 筆');
 assert(css.includes('.item-summary-store') && css.includes('.item-summary-row'), 'CSS 品項整理樣式');
+
+// 2026-12-17 截圖回歸：蝦米便當 ×17（大小：大）＋ ×3（大，無群組）須合併 ×20
+const { loadDaySummary } = await import(root + 'worker/src/handlers-admin.js');
+const mkOrder = (id, qty, options, note='') => ({ id, session_id:'s1', user_id:'u1', total_cents: qty*9000, prior_paid_cents:0, treat_covered_cents:0, pickup_status:'NotPickedUp', payment_status:'UnpaidCash', note,
+  items_json: JSON.stringify([{ itemId:'m1', itemName:'蝦米便當', quantity:qty, unitPriceCents:9000, lineTotalCents:qty*9000, options }]) });
+const rowsBySql = (sql) => {
+  if (sql.includes('FROM sessions')) return [{ id:'s1', store_id:'st1', order_date:'2026-12-17', cutoff_at:0, cutoff_iso:'', is_open:1, is_treat:0 }];
+  if (sql.includes('FROM orders')) return [
+    mkOrder('o1', 17, [{ group:'大小', name:'大', priceCents:1000 }]),
+    mkOrder('o2', 3, [{ group:'', name:'大', priceCents:1000 }]),
+    mkOrder('o3', 2, [{ group:'', name:'大小：大', priceCents:1000 }]),
+    mkOrder('o4', 4, [{ group:'大小', name:'小', priceCents:0 }]),
+  ];
+  if (sql.includes('FROM users')) return [{ id:'u1', seat_no:'01', student_no:'01', student_name:'測試' }];
+  if (sql.includes('FROM menu_items')) return [{ id:'m1', store_id:'st1', name:'蝦米便當', options_json: JSON.stringify([{ group:'大小', name:'大', priceCents:1000 }, { group:'大小', name:'小', priceCents:0 }]) }];
+  if (sql.includes('FROM stores')) return [{ id:'st1', name:'蝦米飯' }];
+  return [];
+};
+const fakeDb = { prepare: (sql) => ({ bind: () => ({ all: async () => ({ results: rowsBySql(sql) }), first: async () => rowsBySql(sql)[0] || null }) }) };
+const summary = await loadDaySummary(fakeDb, 'c1', '2026-12-17');
+const items = summary.itemSummary.stores[0].items;
+const big = items.filter((i) => i.options[0]?.name === '大');
+assert.equal(big.length, 1, '同選項不同快照格式須合併為一列');
+assert.equal(big[0].quantity, 22, '17+3+2=22 份');
+assert.equal(big[0].subtotal, 22*90, '合併後金額不變');
+assert.equal(big[0].options[0].group, '大小', '群組補齊為大小');
+assert.equal(items.length, 2, '不同選項（小）仍分列');
+assert.equal(summary.itemSummary.totalQuantity, 26, '總份數不變');
+assert(summary.orders.every((o) => o.lines[0].options[0].group === '大小'), '訂單明細選項群組一致');
+// 底部導覽：grid 等寬欄 + nav-count，6~7 分頁不溢出
+assert(css.includes('grid-template-columns:repeat(var(--nav-count,5),minmax(0,1fr))'), 'nav grid 等寬');
+assert(app.includes('--nav-count:${tabs.length}'), 'navHtml 設定分頁數');
 console.log('test-item-summary PASS');

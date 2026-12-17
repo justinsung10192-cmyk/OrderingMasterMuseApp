@@ -33,14 +33,18 @@ p{overflow-wrap:anywhere}
 .header .wallet b{font-size:20px}
 .refresh-btn{background:rgba(255,255,255,.12)!important;color:#fff!important;border-color:rgba(255,255,255,.65)!important;min-height:48px}
 
-/* Bottom nav: >=68px + safe area */
-.nav{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;gap:2px;
+/* Bottom nav: >=68px + safe area。grid 等寬欄（--nav-count 由 navHtml 設定），
+   6～7 分頁（管理員/幹部/臨時管理員）在 iPhone 寬度完整顯示不溢出（2026-12-17）。 */
+.nav{position:fixed;left:0;right:0;bottom:0;z-index:30;display:grid;
+ grid-template-columns:repeat(var(--nav-count,5),minmax(0,1fr));gap:2px;
+ width:100%;max-width:100vw;box-sizing:border-box;overflow:hidden;
  background:rgba(255,253,248,.94);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
  border-top:1px solid var(--line);box-shadow:0 -6px 24px rgba(30,50,40,.1);
  padding:6px max(6px,env(safe-area-inset-right,0px)) calc(6px + env(safe-area-inset-bottom,0px)) max(6px,env(safe-area-inset-left,0px))}
-.nav button{flex:1 1 0;min-width:0;min-height:var(--nav-h);border:0;background:none;color:var(--muted);
- border-radius:16px;font-size:13px;font-weight:700;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:6px 2px}
-.nav button svg{width:25px;height:25px}
+.nav button{min-width:0;width:100%;min-height:var(--nav-h);border:0;background:none;color:var(--muted);
+ border-radius:16px;font-size:13px;font-weight:700;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:6px 1px;overflow:hidden}
+.nav button span{white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;line-height:1.2}
+.nav button svg{width:24px;height:24px;flex:0 0 auto}
 .nav button.on{color:var(--ledger);background:linear-gradient(160deg,#dff3e4,#fff0cf);box-shadow:inset 0 0 0 1.5px #b9dcc2}
 
 /* Layout / cards */
@@ -201,7 +205,7 @@ details.week summary{font-size:16px}
 /* Small phones */
 @media (max-width:380px){
  .main{padding-left:10px;padding-right:10px}.card{padding:15px}
- .header .sub{max-width:52vw}.nav button{font-size:12px}.nav button svg{width:23px;height:23px}
+ .header .sub{max-width:52vw}.nav{gap:1px;padding-left:max(4px,env(safe-area-inset-left,0px));padding-right:max(4px,env(safe-area-inset-right,0px))}.nav button{font-size:11.5px;padding:6px 0}.nav button svg{width:22px;height:22px}
  .wrapped-body{padding:26px 20px 14px}.wrapped-nav .btn{min-width:96px;padding:12px 14px}
  .qty{min-width:118px;gap:8px}.cal-cell{min-height:50px;padding:3px}
 }
@@ -216,7 +220,7 @@ details.week summary{font-size:16px}
 @media (max-height:500px) and (orientation:landscape){
  :root{--nav-h:56px}.header{padding-top:calc(6px + env(safe-area-inset-top,0px));padding-bottom:8px}
  .header .wallet{margin-top:4px;min-height:34px;padding:3px 12px}.header h1{font-size:18px}
- .nav button{min-height:56px;flex-direction:row;gap:6px}.nav button svg{width:21px;height:21px}
+ .nav button{min-height:56px;flex-direction:row;gap:4px;font-size:12px}.nav button svg{width:20px;height:20px}
  .wrapped-card{height:100%;width:min(100%,720px)}.wrapped-body{padding-top:20px}
  .w-big{font-size:64px}.modal{max-height:96dvh}
 }

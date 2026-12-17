@@ -17,7 +17,7 @@ for (const needle of ['renderGate', 'gate-recheck', '重新檢查', '登出（�
   "window.addEventListener('focus'", 'visibilitychange', 'appinstalled', 'beforeinstallprompt']) {
   assert(app.includes(needle), `門檻缺少：${needle}`);
 }
-assert(sw.includes('ordering-master-v20'), 'SW 快取須 bump v20');
+assert(sw.includes('ordering-master-v21'), 'SW 快取須 bump v21');
 
 // 後端強制
 assert(index.includes('PUSH_GATE_EXEMPT') && index.includes("'PUSH_REQUIRED'"), '後端須有 PUSH_REQUIRED 強制');

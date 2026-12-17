@@ -65,6 +65,21 @@ export function publicUser(u) {
 export function orderItems(order) {
   try { const v = JSON.parse(order?.items_json || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
 }
+// 選項快照正規化（2026-12-17 修品項整理重複列）：舊訂單快照格式不一，
+// 同一選項可能寫成 {group:'大小',name:'大'}、{group:'',name:'大'} 或
+// {group:'',name:'大小：大'}。聚合/顯示前統一成 {group,name,priceCents}，
+// 不改真實訂單資料。群組缺失時的補齊由呼叫端依菜單定義/同日其他訂單推斷。
+export function normalizeOptionSnapshot(op) {
+  let group = String(op?.group || '').trim().replace(/\s+/g, ' ');
+  let name = String(op?.name || '').trim().replace(/\s+/g, ' ');
+  const embedded = name.match(/^([^：:]{1,20})[：:]\s*(.+)$/);
+  if (embedded && (!group || embedded[1].trim() === group)) {
+    group = embedded[1].trim();
+    name = embedded[2].trim();
+  }
+  const priceCents = Math.round(Number(op?.priceCents ?? Math.round(Number(op?.price || 0) * 100)));
+  return { name, group, priceCents };
+}
 export function orderLines(order) {
   return orderItems(order).map((i) => {
     const quantity = Number(i.quantity || 0);
@@ -73,16 +88,23 @@ export function orderLines(order) {
     return {
       name: i.itemName || i.name || '未命名品項', quantity,
       unitPrice: Math.round(unitPriceCents) / 100, lineTotal: Math.round(lineTotalCents) / 100,
-      options: (i.options || []).map((op) => ({
-        name: op.name || '', group: op.group || '',
-        price: Math.round(Number(op.priceCents ?? Math.round(Number(op.price || 0) * 100))) / 100,
-      })),
+      options: (i.options || []).map((op) => {
+        const n = normalizeOptionSnapshot(op);
+        return { name: n.name, group: n.group, price: n.priceCents / 100 };
+      }).filter((op) => op.name),
     };
   });
 }
 export function publicOrder(o) {
   return {
-    orderId: o.id, sessionId: o.session_id, items: orderItems(o),
+    orderId: o.id, sessionId: o.session_id,
+    items: orderItems(o).map((i) => ({
+      ...i,
+      options: (i.options || []).map((op) => {
+        const n = normalizeOptionSnapshot(op);
+        return { ...op, name: n.name, group: n.group, priceCents: n.priceCents, price: n.priceCents / 100 };
+      }).filter((op) => op.name),
+    })),
     totalPrice: Math.round(Number(o.total_cents || 0)) / 100, totalCents: Number(o.total_cents || 0),
     priorPaid: Math.round(Number(o.prior_paid_cents || 0)) / 100, priorPaidCents: Number(o.prior_paid_cents || 0),
     treatCovered: Math.round(Number(o.treat_covered_cents || 0)) / 100,

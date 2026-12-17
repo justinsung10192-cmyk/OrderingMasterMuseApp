@@ -10,7 +10,7 @@ const admin = fs.readFileSync(root + 'worker/src/handlers-admin.js', 'utf8');
 const db = fs.readFileSync(root + 'worker/src/db.js', 'utf8');
 
 // 擷取共用訂單呈現函式，以合成資料實際 render（等效 jsdom 的 HTML 驗證）
-const start = app.indexOf('function paymentBadge');
+const start = app.indexOf('function normalizeOptionDisplay');
 const end = app.indexOf('\nconst state = {', start);
 assert(start >= 0 && end > start, '找不到訂單呈現函式');
 const ctx = {
@@ -58,8 +58,8 @@ assert(!app.includes("esc(o.paymentStatus) · 取餐"), '不可再顯示英文�
 assert(css.includes('.order-note') && css.includes('.option-tag') && css.includes('.verify-method'), 'CSS 須含核銷/備註/選項樣式');
 
 // 後端明細欄位
-assert(db.includes('export function orderLines') && db.includes('lineTotal') && db.includes('group: op.group'), 'orderLines 須含小計與選項群組');
+assert(db.includes('export function orderLines') && db.includes('lineTotal') && db.includes('normalizeOptionSnapshot'), 'orderLines 須含小計與選項群組');
 assert(core.includes('lines: orderLines(o), note: o.note'), '錢包訂單須回 lines/note');
-assert(admin.includes('lines: orderLines(o), note: o.note'), '總覽訂單須回 lines/note');
+assert(admin.includes('normalizeDayOptions(storeId, rawItems[idx]'), '總覽訂單 lines 選項須正規化');
 
 console.log('test-verify-order-detail: PASS');
