@@ -327,3 +327,22 @@
   （時鐘邊界 09:59/10:00/13:59/14:00、週末/放假/管理員已使用、幹部唯讀邊界、
   臨時管理員日常可/敏感不可、失效被擋、audit 標記）、validate/security/exception/
   靜態測試。iPhone 真機釘選/通知/推播送達仍待使用者實測。
+
+### v19 部署完成（2026-12-17 上午，Asia/Taipei）
+
+- Migration 0006 已套用正式 D1（users.temp_admin_authorized/is_officer、
+  admin_activity_days、temp_admin_grants 皆存在；FK check 0 違規）。
+- Worker 重新部署（etag `e8c57cab…`，plain_text vars APP_NAME/TIMEZONE/
+  ALLOWED_ORIGINS、D1 綁定、VAPID secrets、Cron `0 * * * *` 保留）；
+  health ok、CORS 正確、pushConfigured true。
+- GitHub commit `cfcc6e5c22563b45dc985cca69c05f843ff579c5`（20 檔，
+  不含個資/備份）；Pages 自動部署，線上 sw `ordering-master-v19`。
+- 線上臨時幹部帳號驗證（測完硬刪除，users 回到 40、殘留 0）：
+  登入 role=Officer、officerGetTodayOrders 可查當日、
+  adminGetDashboard 回 403 FORBIDDEN、無推播訂閱 placeOrder 回
+  403 PUSH_REQUIRED、getTempAdminStatus 正常（2026-12-17 管理員已在
+  10:00 前使用系統，當日臨時管理員不啟動，符合規則）。
+- 本機關鍵測試：test-push-gate PASS、test-global-static PASS
+  （116 data-actions、110 API actions）、語法檢查通過。
+- 待管理員操作：指定幹部與臨時管理員授權人（目前皆未指定）；
+  iPhone 真機釘選/通知/推播送達仍待使用者實測。
