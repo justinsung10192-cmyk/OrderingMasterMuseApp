@@ -372,3 +372,18 @@
 - Worker 已部署（etag `558b3cb6…`，plain_text vars、D1、VAPID secrets、
   Cron `0 * * * *` 保留）；health、CORS、pushConfigured 驗證通過。
   GitHub/Pages 線上驗證見後續部署紀錄。
+
+### v20 部署完成（2026-12-17 上午，Asia/Taipei）
+
+- GitHub commit `20126028f351992c8a62176df59594f04a5ca207`（19 檔，不含個資/備份）；
+  Pages 自動部署，線上 sw `ordering-master-v20`，線上 app.js 與本機 md5 一致，
+  身分選單含「臨時管理員」、無老師/師長字樣與兩步驟授權按鈕。
+- Worker etag `558b3cb6…`；部署後 bindings 核對：plain_text vars
+  （ALLOWED_ORIGINS/APP_NAME/TIMEZONE）、D1、VAPID 三 secret 保留，
+  Cron `0 * * * *` 保留；health、CORS、pushConfigured 正常。
+- 線上臨時 TempAdmin 帳號驗證（測完硬刪除，users 回到 40、殘留 0、FK 0 違規）：
+  登入 role=TempAdmin、officerGetTodayOrders 可查當日、
+  getTempAdminStatus 正常（2026-12-17 管理員已在 10:00 前使用，今日不啟動）、
+  adminGetDashboard 與 calendarLogs 皆 403。
+- 正式身分現況：管理員 4、幹部 1、臨時管理員 0、老師 0；管理員在帳號頁
+  身分選單直接選「臨時管理員」即可指定。
