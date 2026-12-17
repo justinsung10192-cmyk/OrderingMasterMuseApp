@@ -117,7 +117,7 @@ UPDATE stores SET is_active=1, is_deleted=0 WHERE id IN ('seed-store-1','seed-st
 UPDATE menu_items SET is_active=1, is_deleted=0 WHERE id LIKE 'seed-item-%';
 UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1,
   wallet_balance_cents=0, is_disabled=0, duty_exempt=0,
-  role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END,
+  role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END, is_officer=0, temp_admin_authorized=0,
   student_name='同學' || student_no
   WHERE class_id='demo';
 UPDATE classes SET pure_balance_mode=0, votes_per_week=3, overdue_remind_hours=24, settlement_cutoff='15:00', name='三年甲班' WHERE class_id='demo';

@@ -1,7 +1,7 @@
 // 資安測試＋滲透測試：只測本地新系統（wrangler dev + 本地 D1），不測舊系統。
 // 用法：先跑 migrate + seed + wrangler dev，再執行 node scripts/security-test.mjs
 // 涵蓋：SQL 注入、XSS（儲存型／反射型）、越權（學生→管理員 API、A 改 B 訂單、
-// 師長權限邊界）、登入暴力破解限制、token 偽造／舊 token 失效、PIN 猜測限制、
+// 老師身分移除邊界）、登入暴力破解限制、token 偽造／舊 token 失效、PIN 猜測限制、
 // CORS、敏感資料外洩（密碼雜湊／AI 金鑰／備份）、外部攻擊者繞過登入／核銷／金流。
 import { execSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -46,7 +46,7 @@ function weekLabelOf(dateStr) {
 }
 function resetTestData() {
   const sql = `
-UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1, wallet_balance_cents=0, is_disabled=0, role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END WHERE class_id='demo' AND student_no IN ('01','02','03','05');
+UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1, wallet_balance_cents=0, is_disabled=0, role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END, is_officer=0, temp_admin_authorized=0 WHERE class_id='demo' AND student_no IN ('01','02','03','05');
 DELETE FROM login_attempts WHERE key LIKE 'login:03:%' OR key LIKE 'pin:%';
 DELETE FROM verification_records WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','03','05'));
 DELETE FROM votes WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','03','05'));
@@ -62,6 +62,7 @@ DELETE FROM menu_items WHERE class_id='demo' AND store_id NOT IN ('seed-store-1'
 DELETE FROM stores WHERE class_id='demo' AND id NOT IN ('seed-store-1','seed-store-2','seed-store-3');
 DELETE FROM calendar_events WHERE class_id='demo' AND title LIKE 'S-%';
 DELETE FROM menu_recommendations WHERE class_id='demo' AND store_name LIKE 'S-%';
+DELETE FROM leave_requests WHERE class_id='demo' AND user_id IN (SELECT id FROM users WHERE student_no IN ('01','02','03','05'));
 `;
   const resetFile = join(tmpdir(), 'ordering-sec-reset.sql');
   writeFileSync(resetFile, sql);
@@ -152,18 +153,17 @@ async function main() {
   const wh = await gas('getWalletHistory', {}, stu02);
   check('B 學生的錢包歷史看不到 A 的交易', !(wh.data.transactions || []).some((t) => (t.note || '').includes(order.data.orderId)));
 
-  console.log('-- 師長權限邊界 --');
+  console.log('-- 老師身分已移除 --');
   const teacher = await gas('adminCreateUser', { studentNo: TEACHER_NO, studentName: '老師', password: 'Teacher01pass', role: 'Teacher' }, adminToken);
-  check('管理員可建立師長帳號', teacher.ok === true);
+  check('不可再建立老師身分帳號', teacher.ok === false);
+  const setTeacher = await gas('adminSetRole', { userId: u01.id, role: 'Teacher' }, adminToken);
+  check('不可再把帳號改為老師身分', setTeacher.ok === false);
+  const bruteUser = await gas('adminCreateUser', { studentNo: TEACHER_NO, studentName: '暴力測試', password: 'Teacher01pass', role: 'Student' }, adminToken);
+  check('建立暴力破解測試學生帳號', bruteUser.ok === true && bruteUser.data?.user?.role === 'Student');
   const tLogin = await gas('login', { studentNo: TEACHER_NO, password: 'Teacher01pass' });
   const tToken = tLogin.data.token;
-  const tOrder = await gas('placeOrder', { sessionId: sess.data.sessionId, selections: [{ itemId: item.data.itemId, quantity: 1, optionIndexes: [] }] }, tToken);
-  check('師長不可訂餐', tOrder.ok === false);
-  const tAdmin = await gas('adminGetDashboard', {}, tToken);
-  check('師長不可看管理總覽', tAdmin.ok === false);
-  await gas('pushSubscribe', { endpoint: `https://push.example.test/sec-teacher-${TS}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, tToken);
-  const tCal = await gas('calendarCreate', { eventDate: taipeiToday(4), title: `S-師長事件-${TS}` }, tToken);
-  check('師長可新增行事曆事件', tCal.ok === true);
+  check('學生不可看行事曆異動紀錄（舊師長例外已移除）', (await gas('calendarLogs', {}, tToken)).ok === false);
+  check('學生不可看管理總覽', (await gas('adminGetDashboard', {}, tToken)).ok === false);
 
   console.log('-- 登入暴力破解限制 --');
   for (let i = 0; i < 5; i++) await gas('login', { studentNo: TEACHER_NO, password: 'wrong' });
@@ -241,7 +241,7 @@ async function main() {
   await gas('adminPublishWeek', { weekLabel }, adminToken);
   check('他店品項寫入成功（前置）', otherStoreItem.ok === true);
 
-  await gas('adminDeleteUser', { userId: teacher.data.user.id }, adminToken);
+  await gas('adminDeleteUser', { userId: bruteUser.data.user.id }, adminToken);
   console.log(`\n== 結果：${pass} 通過，${fail} 失敗 ==`);
   if (failures.length) console.log('失敗項目：\n- ' + failures.join('\n- '));
   process.exit(fail ? 1 : 0);

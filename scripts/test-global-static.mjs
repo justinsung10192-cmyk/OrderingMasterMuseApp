@@ -24,7 +24,7 @@ const apiActions = new Set([
 const backendKeys = new Set([...worker.matchAll(/^\s{2}(?:async )?([A-Za-z][A-Za-z0-9]*)\(/gm)].map((m) => m[1]));
 for (const action of apiActions) assert(backendKeys.has(action), `前端 API ${action} 後端不存在`);
 
-// admin* action 必須在 ADMIN 權限集合（calendarLogs 另有 Teacher 例外但仍在集合內）
+// admin* action 必須在 ADMIN 權限集合（calendarLogs 僅管理員/啟動中臨時管理員）
 const adminSet = new Set([...index.match(/const ADMIN = new Set\(\[([\s\S]*?)\]\);/)[1].matchAll(/'([^']+)'/g)].map((m) => m[1]));
 for (const action of backendKeys) {
   if (action.startsWith('admin') || action.startsWith('ai') || action.startsWith('lunchCrawl')) {
@@ -75,5 +75,13 @@ assert(/--nav-h:\s*68px/.test(css) && /\.nav button\{[^}]*min-height:var\(--nav-
   assert(app.includes('data-action="v-settle-all"') && app.includes('data-action="dash-settle-all"'), '核銷與總覽須有繳清全部按鈕');
   assert(app.includes("api('adminPreviewSettleAll'") && app.includes("api('adminSettleAll'"), '繳清全部須先預覽再確認');
 }
+
+// 身分選單（2026-12-17）：學生/幹部/臨時管理員/管理員，老師身分與兩步驟授權按鈕不可回歸
+assert(app.includes('<option value="TempAdmin">臨時管理員</option>'), '新增帳號身分選單須含臨時管理員');
+assert(app.includes("['Student', 'Officer', 'TempAdmin', 'Admin']"), '既有帳號身分選單須含臨時管理員');
+assert(!app.includes('Teacher') && !app.includes('師長'), '前端不可再出現老師/師長身分');
+assert(!app.includes('temp-admin-auth'), '不可再有兩步驟臨時授權按鈕');
+assert(!index.includes('TEACHER_ALLOWED'), '後端不可再有師長白名單');
+assert(worker.includes("role === 'TempAdmin'"), '後端須有 TempAdmin 有效身分判定');
 
 console.log(`test-global-static: PASS (${dataActions.size} data-actions, ${apiActions.size} API actions)`);

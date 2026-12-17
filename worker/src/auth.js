@@ -11,7 +11,7 @@
 //   新：validate 比對使用者的 auth_version，改密碼／停用／升降權限後舊 token 全失效。
 
 import { appError, sha256Hex, randomHex, hashPassword, verifyPassword, createPassword, nowMs, uuid, timingSafeEqualHex } from './lib.js';
-import { qOne, qRun, qAll } from './db.js';
+import { qOne, qRun, qAll, effectiveRole } from './db.js';
 
 export const SESSION_SECONDS = 6 * 60 * 60;
 export const MAX_LOGIN_FAILS = 5;
@@ -44,7 +44,7 @@ export async function validateSession(db, token) {
   if (user.is_disabled) throw appError('DISABLED', '此帳號已停用。', 403);
   // auth_version：改密碼／重設／停用後舊 token 即失效（舊系統 validate 未檢查）
   if (Number(rec.auth_version || 0) !== Number(user.auth_version || 0)) throw appError('UNAUTHORIZED', '登入狀態已失效，請重新登入。', 401);
-  if (user.is_officer && user.role === 'Student') user.role = 'Officer'; // 幹部旗標（D1 無法重建 users 改 CHECK）
+  user.role = effectiveRole(user); // 有效身分：Student/Officer/TempAdmin/Admin；舊 Teacher 降為 Student
   return user;
 }
 

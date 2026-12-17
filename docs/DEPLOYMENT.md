@@ -346,3 +346,29 @@
   （116 data-actions、110 API actions）、語法檢查通過。
 - 待管理員操作：指定幹部與臨時管理員授權人（目前皆未指定）；
   iPhone 真機釘選/通知/推播送達仍待使用者實測。
+
+## 臨時管理員改直接身分＋移除老師身分（2026-12-17，sw v20）
+
+- 使用者回報找不到臨時管理員選擇入口：身分選單改為四種直接選擇——
+  學生／幹部／臨時管理員／管理員。新增帳號與既有帳號改身分都可直接選
+  「臨時管理員」，移除幹部列旁的兩步驟授權按鈕。
+- 身分模型：有效身分 `Student`／`Officer`／`TempAdmin`／`Admin`；
+  底層沿用旗標儲存（Officer = Student+is_officer，
+  TempAdmin = Student+is_officer+temp_admin_authorized），API/前端一致回 `TempAdmin`。
+  未啟動時臨時管理員同幹部唯讀當日訂單；啟動規則不變（週一至五非假日、
+  管理員 10:00 前未使用、10:00–14:00 自動啟動、日常管理範圍與禁止項不變）。
+  `adminSetTempAdminAuthorized` 保留相容（true 等同改 TempAdmin、false 降回幹部）。
+  不能變更自己的身分；最後一位管理員不可降級；改身分後舊 token 失效。
+- 移除老師/師長身分：身分選單、新增帳號、角色標籤、導覽、行事曆請假/異動紀錄
+  特殊權限、後端接受清單全部移除；傳入 `Teacher` 一律拒絕。正式庫查無 Teacher
+  帳號（0 人，遷移 0 筆）；migration `0007_remove_teacher_identity.sql` 已套正式 D1
+  （清舊 Teacher token、轉 Student 並清旗標、旗標組合正規化；FK check 0 違規）。
+  D1 users.role CHECK 仍含 Teacher 字樣（正式環境無法重建表），後端有效身分一律降學生，
+  備份還原亦正規化，舊備份無法復活老師身分。
+- 本機測試：validate 176/176、test-officer-temp-admin 52/52（直接建立 TempAdmin、
+  未啟動唯讀、啟動日常可/敏感不可、身分互換、Teacher 拒絕與舊資料降級、
+  自我/最後管理員防呆）、security 47/47、exception 379/379、
+  test-global-static PASS、test-push-gate PASS。
+- Worker 已部署（etag `558b3cb6…`，plain_text vars、D1、VAPID secrets、
+  Cron `0 * * * *` 保留）；health、CORS、pushConfigured 驗證通過。
+  GitHub/Pages 線上驗證見後續部署紀錄。

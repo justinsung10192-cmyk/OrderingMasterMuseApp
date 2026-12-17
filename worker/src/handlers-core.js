@@ -225,7 +225,7 @@ export const coreActions = {
     // 單一查詢取場次菜單（舊系統 getBootstrap 不含菜單；場次詳情另由 getSession 取）
     const tally = {};
     for (const v of allVotes) tally[String(v.store_id)] = (tally[String(v.store_id)] || 0) + 1;
-    const tempAdmin = (user.role === 'Admin' || user.role === 'Officer')
+    const tempAdmin = ['Admin', 'Officer', 'TempAdmin'].includes(user.role)
       ? await evaluateTempAdmin(ctx.db, ctx.env, classId).catch(() => null) : null;
     return {
       user: publicUser(user), isAdmin: user.role === 'Admin' || isTempAdminUser(user, tempAdmin),
@@ -245,7 +245,7 @@ export const coreActions = {
   async getSession(data, ctx) {
     const session = await qOne(ctx.db, 'SELECT * FROM sessions WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.sessionId), ctx.classId]);
     if (!session) throw appError('NOT_FOUND', '找不到場次。');
-    if (!session.is_open && ctx.user.role !== 'Admin') throw appError('CLOSED', '此場次尚未開放。');
+    if (!session.is_open && ctx.user.role !== 'Admin' && !ctx.isTempAdmin) throw appError('CLOSED', '此場次尚未開放。');
     const [store, menuItems, existingOrder, classRow, holiday] = await Promise.all([
       qOne(ctx.db, 'SELECT * FROM stores WHERE id = ?', [session.store_id]),
       loadMenuItems(ctx.db, ctx.classId, session.store_id, session.order_date),

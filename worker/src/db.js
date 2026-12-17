@@ -40,11 +40,22 @@ export async function audit(db, classId, actorId, action, targetType = '', targe
   await qRun(db, 'INSERT INTO audit_log (id, class_id, actor_id, action, target_type, target_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     [crypto.randomUUID(), classId, actorId, action, targetType, targetId, JSON.stringify(detail), Date.now()]);
 }
+// 有效身分（2026-12-17）：學生 / 幹部 / 臨時管理員 / 管理員。
+// D1 users.role CHECK 仍含舊 Teacher 且無法在正式環境重建表，故幹部與臨時管理員
+// 以 Student + is_officer/temp_admin_authorized 旗標表示；舊 Teacher 一律視為學生，
+// 不再有任何特殊權限（migration 0007 亦會把正式資料轉為 Student 並清 token）。
+export function effectiveRole(u) {
+  if (!u) return 'Student';
+  if (u.role === 'Admin') return 'Admin';
+  if (u.role === 'Student' && Number(u.is_officer) === 1 && Number(u.temp_admin_authorized) === 1) return 'TempAdmin';
+  if (u.role === 'Student' && Number(u.is_officer) === 1) return 'Officer';
+  return 'Student';
+}
 export function publicUser(u) {
   if (!u) return null;
   return {
     id: u.id, name: u.student_name, studentName: u.student_name, studentNo: u.student_no,
-    seatNo: u.seat_no, email: u.email || '', role: (u.is_officer && u.role === 'Student') ? 'Officer' : u.role,
+    seatNo: u.seat_no, email: u.email || '', role: effectiveRole(u),
     walletBalance: Math.round(Number(u.wallet_balance_cents || 0)) / 100,
     walletBalanceCents: Number(u.wallet_balance_cents || 0),
     mustChangePassword: Boolean(u.must_change_password), isDisabled: Boolean(u.is_disabled),

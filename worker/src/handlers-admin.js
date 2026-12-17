@@ -9,7 +9,7 @@
 //   訂單呈現——users 表無 is_deleted 欄位，故以 is_disabled=1 + student_name 標記呈現，訂單保留）。
 // - 全部管理員寫入操作寫 audit_log（舊系統只有行事曆 log）。
 import { appError, uuid, nowMs, taipeiDateString, weekLabelOf, currentWeekLabel, nextWeekLabel, weekDates, isValidWeekLabel, cutoffMsForDate, taipeiLocalToMs, weekdayName, reqStr, reqInt, reqId, reqMoney, reqBool, reqTime, normalizeOptions, isValidDateStr } from './lib.js';
-import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, publicOrder, orderItems, orderLines, outstandingCents, stmt } from './db.js';
+import { qOne, qAll, qRun, getClass, getSetting, setSetting, audit, publicUser, effectiveRole, publicOrder, orderItems, orderLines, outstandingCents, stmt } from './db.js';
 import { bumpAuthVersion, defaultPasswordCredentials, createPassword } from './auth.js';
 import { refundOrder, withConflictRetry } from './money.js';
 import { coreActions } from './handlers-core.js';
@@ -17,6 +17,20 @@ import { sendPushToClass, pushConfigured } from './push.js';
 import { evaluateTempAdmin } from './roles.js';
 
 function money(c) { return Math.round(Number(c || 0)) / 100; }
+
+// 身分模型（2026-12-17）：學生 Student / 幹部 Officer / 臨時管理員 TempAdmin / 管理員 Admin。
+// 底層儲存：Officer = Student+is_officer，TempAdmin = Student+is_officer+temp_admin_authorized。
+// 舊 Teacher 身分已移除：明確傳入 Teacher 一律拒絕；其他未知值沿用舊行為降為 Student。
+const IDENTITY_STORAGE = {
+  Student: { dbRole: 'Student', isOfficer: 0, tempAdminAuthorized: 0 },
+  Officer: { dbRole: 'Student', isOfficer: 1, tempAdminAuthorized: 0 },
+  TempAdmin: { dbRole: 'Student', isOfficer: 1, tempAdminAuthorized: 1 },
+  Admin: { dbRole: 'Admin', isOfficer: 0, tempAdminAuthorized: 0 },
+};
+function parseIdentity(rawRole) {
+  if (rawRole === 'Teacher') throw appError('INVALID_INPUT', '老師身分已移除，請選擇學生、幹部、臨時管理員或管理員。');
+  return Object.hasOwn(IDENTITY_STORAGE, rawRole) ? rawRole : 'Student';
+}
 
 // 全班錢包總餘額（2026-12-13 新增）：SQL 聚合整數分，避免前端逐筆加總誤差。僅管理員 handler 使用。
 async function walletTotals(db, classId) {
@@ -687,22 +701,31 @@ export const adminActions = {
     };
   },
   async getTempAdminStatus(_data, ctx) {
-    return { tempAdmin: ctx.tempAdmin || await evaluateTempAdmin(ctx.db, ctx.env, ctx.classId), isTempAdmin: Boolean(ctx.isTempAdmin), role: ctx.user.role, authorized: Boolean(ctx.user.temp_admin_authorized) };
+    return { tempAdmin: ctx.tempAdmin || await evaluateTempAdmin(ctx.db, ctx.env, ctx.classId), isTempAdmin: Boolean(ctx.isTempAdmin), role: ctx.user.role, authorized: ctx.user.role === 'TempAdmin' };
   },
+  // 相容舊 API（主入口已改為身分選單直接選 TempAdmin）：authorized=true 等同改身分為臨時管理員，
+  // authorized=false 將臨時管理員降回幹部；學生/幹部以外的身分不適用。
   async adminSetTempAdminAuthorized(data, ctx) {
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
     const authorized = reqBool(data.authorized, false, '臨時管理員授權');
-    if (authorized && target.role !== 'Officer' && !target.is_officer) throw appError('INVALID_INPUT', '臨時管理員授權人限幹部，請先把角色設為幹部。');
-    await qRun(ctx.db, 'UPDATE users SET temp_admin_authorized = ?, updated_at = ? WHERE id = ?', [authorized ? 1 : 0, nowMs(), target.id]);
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetTempAdminAuthorized', 'user', target.id, { authorized });
-    return { ok: true, userId: target.id, authorized };
+    const fromRole = effectiveRole(target);
+    if (fromRole === 'Admin') throw appError('INVALID_INPUT', '管理員不需臨時管理員身分。');
+    const toRole = authorized ? 'TempAdmin' : (fromRole === 'TempAdmin' ? 'Officer' : fromRole);
+    if (toRole !== fromRole) {
+      const st = IDENTITY_STORAGE[toRole];
+      await qRun(ctx.db, 'UPDATE users SET role = ?, is_officer = ?, temp_admin_authorized = ?, updated_at = ? WHERE id = ?',
+        [st.dbRole, st.isOfficer, st.tempAdminAuthorized, nowMs(), target.id]);
+      await bumpAuthVersion(ctx.db, target.id);
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetTempAdminAuthorized', 'user', target.id, { authorized, fromRole, role: toRole });
+    return { ok: true, userId: target.id, authorized, role: toRole };
   },
   async adminCreateUser(data, ctx) {
     const studentNo = reqStr(data.studentNo, 30);
     const seatNo = reqStr(data.seatNo || studentNo, 30);
     const studentName = reqStr(data.studentName, 24);
-    const role = ['Admin', 'Teacher', 'Officer'].includes(data.role) ? data.role : 'Student';
+    const role = parseIdentity(data.role);
     if (!/^\d{1,30}$/.test(studentNo) || !/^\d{1,30}$/.test(seatNo)) throw appError('INVALID_INPUT', '座號/學號格式不正確。');
     if (!studentName) throw appError('INVALID_INPUT', '請填寫姓名。');
     const password = String(data.password || '');
@@ -711,8 +734,9 @@ export const adminActions = {
     if (dup) throw appError('DUPLICATE', '此座號／學號已存在。', 409);
     const id = uuid();
     const { salt, hash } = await createPassword(password);
-    await qRun(ctx.db, 'INSERT INTO users (id, class_id, student_no, seat_no, student_name, email, password_hash, salt, role, is_officer, wallet_balance_cents, is_disabled, must_change_password, duty_exempt, auth_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)',
-      [id, ctx.classId, studentNo, seatNo, studentName, reqStr(data.email || '', 100), hash, salt, role === 'Officer' ? 'Student' : role, role === 'Officer' ? 1 : 0, nowMs(), nowMs()]);
+    const identity = IDENTITY_STORAGE[role];
+    await qRun(ctx.db, 'INSERT INTO users (id, class_id, student_no, seat_no, student_name, email, password_hash, salt, role, is_officer, temp_admin_authorized, wallet_balance_cents, is_disabled, must_change_password, duty_exempt, auth_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)',
+      [id, ctx.classId, studentNo, seatNo, studentName, reqStr(data.email || '', 100), hash, salt, identity.dbRole, identity.isOfficer, identity.tempAdminAuthorized, nowMs(), nowMs()]);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminCreateUser', 'user', id, { studentNo, role });
     const fresh = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ?', [id]);
     return { ok: true, user: publicUser(fresh) };
@@ -753,17 +777,20 @@ export const adminActions = {
   async adminSetRole(data, ctx) {
     const target = await qOne(ctx.db, 'SELECT * FROM users WHERE id = ? AND class_id = ?', [reqId(data.userId), ctx.classId]);
     if (!target) throw appError('NOT_FOUND', '找不到使用者。');
-    const role = ['Admin', 'Teacher', 'Officer'].includes(data.role) ? data.role : 'Student';
-    // 最後管理員保護寫進同一句 UPDATE（check-then-act 併發可降到零管理員）
-    const dbRole = role === 'Officer' ? 'Student' : role;
-    const res = await qRun(ctx.db, `UPDATE users SET role = ?, is_officer = ?, temp_admin_authorized = CASE WHEN ? = 'Officer' THEN temp_admin_authorized ELSE 0 END, updated_at = ? WHERE id = ?
+    const role = parseIdentity(data.role);
+    const fromRole = effectiveRole(target);
+    if (role === fromRole) return { ok: true, role, unchanged: true };
+    // 防鎖死：不能變更自己的身分（請由其他管理員操作）；最後管理員保護另寫進同一句 UPDATE
+    if (target.id === ctx.user.id) throw appError('FORBIDDEN', '不能變更自己的身分，請由其他管理員操作。');
+    const identity = IDENTITY_STORAGE[role];
+    const res = await qRun(ctx.db, `UPDATE users SET role = ?, is_officer = ?, temp_admin_authorized = ?, updated_at = ? WHERE id = ?
       AND NOT (role = 'Admin' AND ? != 'Admin' AND is_disabled = 0
         AND (SELECT COUNT(*) FROM users WHERE class_id = ? AND role = 'Admin' AND is_disabled = 0) <= 1)`,
-      [dbRole, role === 'Officer' ? 1 : 0, role, nowMs(), target.id, role, ctx.classId]);
+      [identity.dbRole, identity.isOfficer, identity.tempAdminAuthorized, nowMs(), target.id, role, ctx.classId]);
     if (!res.meta?.changes) throw appError('FORBIDDEN', '至少需保留一位管理員。');
     await bumpAuthVersion(ctx.db, target.id);
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetRole', 'user', target.id, { role });
-    return { ok: true };
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetRole', 'user', target.id, { fromRole, role });
+    return { ok: true, role };
   },
   async adminGetSettings(_data, ctx) {
     const [classRow, announcement, aiGemini, aiOpenai, aiModel] = await Promise.all([
@@ -925,7 +952,7 @@ export const adminActions = {
           if (t === 'transactions' && col === 'amount_cents') {
             if (!Number.isInteger(val) || val === 0) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為非零整數分）。`);
           } else if (/_cents$/.test(col) && (!Number.isInteger(val) || val < 0)) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為非負整數分）。`);
-          if (/^(is_|must_|duty_|pure_)/.test(col) && val !== 0 && val !== 1) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為 0 或 1）。`);
+          if (/^(is_|must_|duty_|pure_|temp_admin_)/.test(col) && val !== 0 && val !== 1) throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 須為 0 或 1）。`);
           if (typeof val === 'object') throw appError('INVALID_INPUT', `備份資料格式不正確（${t}.${col} 型別不正確）。`);
         }
       }
@@ -986,8 +1013,19 @@ export const adminActions = {
             written[t]++;
             continue;
           }
-          const cols = RESTORE_COLUMNS[t].filter((c) => row[c] !== undefined && row[c] !== null);
-          const vals = cols.map((c) => row[c]);
+          // 還原身分正規化：舊備份 Teacher 轉學生並清旗標；Admin 清旗標；
+          // TempAdmin 旗標組合（temp=1 必 is_officer=1）；未知 role 降學生。避免還原復活已移除身分。
+          const srcRow = t === 'users' ? { ...row } : row;
+          if (t === 'users') {
+            if (srcRow.role === 'Admin') { srcRow.is_officer = 0; srcRow.temp_admin_authorized = 0; }
+            else if (srcRow.role === 'Student') {
+              srcRow.is_officer = srcRow.is_officer === 1 ? 1 : 0;
+              srcRow.temp_admin_authorized = srcRow.temp_admin_authorized === 1 ? 1 : 0;
+              if (srcRow.temp_admin_authorized === 1) srcRow.is_officer = 1;
+            } else { srcRow.role = 'Student'; srcRow.is_officer = 0; srcRow.temp_admin_authorized = 0; }
+          }
+          const cols = RESTORE_COLUMNS[t].filter((c) => srcRow[c] !== undefined && srcRow[c] !== null);
+          const vals = cols.map((c) => srcRow[c]);
           // id 缺失時補一個；class_id 一律寫本班
           if (!cols.includes('id')) { cols.unshift('id'); vals.unshift(row.id || uuid()); }
           if (!cols.includes('class_id')) { cols.push('class_id'); vals.push(ctx.classId); }

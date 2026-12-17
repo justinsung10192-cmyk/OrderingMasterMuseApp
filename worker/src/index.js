@@ -1,6 +1,6 @@
 // OrderingMasterMuseApp Worker：POST /api/gas（與舊系統相同合約 {action, data, token}，
 // 前端與舊流程不需改呼叫方式）+ GET /api/health + Workers Cron Triggers 提醒。
-// 權限模型：PUBLIC 動作不需登入；ADMIN 動作需 Admin；Teacher 僅能用行事曆與個人設定。
+// 權限模型：PUBLIC 動作不需登入；ADMIN 動作需 Admin（或啟動中的 TempAdmin 日常管理）；身分僅學生/幹部/臨時管理員/管理員。
 // CORS：只允許 ALLOWED_ORIGINS（環境變數，以逗號分隔）；未設定時不回 Access-Control-Allow-Origin。
 import { AppError, appError, jsonResponse, corsHeaders, taipeiDateString, taipeiLocalToMs, weekLabelOf } from './lib.js';
 import { qOne, qAll, qRun, getSetting, setSetting, audit } from './db.js';
@@ -13,12 +13,6 @@ import { sendPushToClass, sendPushToUser, pushConfigured } from './push.js';
 
 const HANDLERS = { ...coreActions, ...adminActions, ...extraActions };
 const PUBLIC = new Set(['getPublicConfig', 'login']); // completeSetup 需登入（以預設密碼登入後、must_change_password 狀態下呼叫），照舊系統
-const TEACHER_ALLOWED = new Set([
-  'getBootstrap', 'getMe', 'getSession', 'getChangelog', 'getAnnualReport',
-  'calendarList', 'calendarCreate', 'calendarUpdate', 'calendarDelete', 'calendarLogs',
-  'completeSetup', 'updateProfile', 'changePassword', 'logout',
-  'pushSubscribe', 'pushUnsubscribe',
-]);
 const ADMIN = new Set([
   'adminSaveSession', 'adminUpdateSessionCutoff', 'adminUpdateSessionDate', 'adminSetWeekCutoff',
   'adminCloseSession', 'adminReopenSession', 'adminDeleteSession', 'adminPublishWeek', 'adminSetHoliday', 'adminRemoveHoliday',
@@ -91,9 +85,9 @@ export default {
         context.user = await validateSession(env.DB, token);
         context.classId = context.user.class_id || 'demo';
         if (context.user.role === 'Admin') await recordAdminActivity(env.DB, context.classId, context.user.id);
-        // 臨時管理員評估（幹部授權人/管理員）：啟動/失效 audit 與推播在此觸發
+        // 臨時管理員評估（幹部/臨時管理員身分/管理員）：啟動/失效 audit 與推播在此觸發
         context.tempAdmin = null; context.isTempAdmin = false;
-        if (context.user.role === 'Admin' || context.user.role === 'Officer') {
+        if (['Admin', 'Officer', 'TempAdmin'].includes(context.user.role)) {
           context.tempAdmin = await evaluateTempAdmin(env.DB, env, context.classId).catch(() => null);
           context.isTempAdmin = isTempAdminUser(context.user, context.tempAdmin);
         }
@@ -102,11 +96,10 @@ export default {
           throw appError('FORBIDDEN', '臨時管理員不可執行此操作（權限/帳號刪除/清除還原/敏感設定僅限管理員）。', 403);
         }
         if ((action === 'officerGetTodayOrders' || action === 'getTempAdminStatus')
-          && !['Officer', 'Admin'].includes(context.user.role)) {
-          throw appError('FORBIDDEN', '僅幹部與管理員可查閱。', 403);
+          && !['Officer', 'TempAdmin', 'Admin'].includes(context.user.role)) {
+          throw appError('FORBIDDEN', '僅幹部、臨時管理員與管理員可查閱。', 403);
         }
-        if (ADMIN.has(action) && !effectiveAdmin && !(context.user.role === 'Teacher' && action === 'calendarLogs')) throw appError('FORBIDDEN', '需要管理員權限。', 403);
-        if (context.user.role === 'Teacher' && !TEACHER_ALLOWED.has(action)) throw appError('FORBIDDEN', '師長帳號僅能使用行事曆與個人設定。', 403);
+        if (ADMIN.has(action) && !effectiveAdmin) throw appError('FORBIDDEN', '需要管理員權限。', 403);
         // 首次設定未完成者：除完成設定相關動作外，一律擋下（舊系統只在 completeSetup 檢查，
         // 但 getBootstrap 等動作會讓未改密碼者繼續使用；新版在路由層統一擋）
         if (context.user.must_change_password && !['completeSetup', 'logout', 'getPublicConfig'].includes(action)) {

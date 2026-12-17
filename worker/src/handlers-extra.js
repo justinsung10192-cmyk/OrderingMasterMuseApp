@@ -264,7 +264,7 @@ export const extraActions = {
   async calendarUpdate(data, ctx) {
     const ev = await qOne(ctx.db, 'SELECT * FROM calendar_events WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
     if (!ev) throw appError('NOT_FOUND', '找不到行事曆事件。');
-    if (ev.created_by !== ctx.user.id && ctx.user.role !== 'Admin' && ctx.user.role !== 'Teacher') throw appError('FORBIDDEN', '只能修改自己建立的行事曆事件。', 403);
+    if (ev.created_by !== ctx.user.id && ctx.user.role !== 'Admin' && !ctx.isTempAdmin) throw appError('FORBIDDEN', '只能修改自己建立的行事曆事件。', 403);
     const title = reqStr(data.title, 100);
     const date = reqStr(data.eventDate, 10);
     if (!title || !isValidDateStr(date)) throw appError('INVALID_INPUT', '標題或日期不正確。');
@@ -277,7 +277,7 @@ export const extraActions = {
   async calendarDelete(data, ctx) {
     const ev = await qOne(ctx.db, 'SELECT * FROM calendar_events WHERE id = ? AND class_id = ?', [reqId(data.id), ctx.classId]);
     if (!ev) throw appError('NOT_FOUND', '找不到行事曆事件。');
-    if (ev.created_by !== ctx.user.id && ctx.user.role !== 'Admin' && ctx.user.role !== 'Teacher') throw appError('FORBIDDEN', '只能刪除自己建立的行事曆事件。', 403);
+    if (ev.created_by !== ctx.user.id && ctx.user.role !== 'Admin' && !ctx.isTempAdmin) throw appError('FORBIDDEN', '只能刪除自己建立的行事曆事件。', 403);
     await qRun(ctx.db, 'DELETE FROM calendar_events WHERE id = ? AND class_id = ?', [ev.id, ctx.classId]);
     await qRun(ctx.db, 'INSERT INTO calendar_event_logs (id, class_id, event_id, action, actor_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [uuid(), ctx.classId, reqId(data.id), 'delete', ctx.user.id, '', nowMs()]);
     return { ok: true };

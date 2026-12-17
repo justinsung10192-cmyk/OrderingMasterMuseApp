@@ -2,7 +2,7 @@
 
 合約：`POST /api/gas`，body `{action, data, token}`，回應 `{ok, data}` 或 `{ok:false, error, code}`。
 動作名稱與舊系統 `api/gas.js` 相同；另加 `GET /api/health`。
-權限：P=公開（不需登入）、A=管理員、T=師長可用、S=學生可用（登入即可）。
+權限：P=公開（不需登入）、A=管理員（或啟動中的臨時管理員日常管理）、S=登入即可。身分僅學生 `Student`／幹部 `Officer`／臨時管理員 `TempAdmin`／管理員 `Admin`（老師身分已於 2026-12-17 移除）。
 
 ## 認證（`worker/src/handlers-core.js`）
 
@@ -104,16 +104,23 @@
 - `adminGetWeekSchedule`：回傳 dates、friendlyLabel、summary，場次含 status／menuCount／orderCount／isHoliday；店家含一般／每日菜單數。漸進載入可帶 `part=core`（先回場次／店家／放假，menuCount／orderCount 為 null、partial=true）再帶 `part=extras`（後補 sessionExtras 空菜單／訂單數、店家菜單數、固定店家、summaryPatch）；不帶 part 為完整回傳。
 - 每日菜單：`adminImportMonthlyMenu` 與廠商 entries 匯入會建立草稿場次；`adminGetDailyMenus` 回傳 days 分組與空菜單場次數。
 
-## 門檻與角色補充（2026-12-16）
+## 門檻與身分補充（2026-12-16，2026-12-17 修訂）
 
 - `PUSH_REQUIRED`（403）：帳號無 push 訂閱時主要寫入操作被拒；登入/首次設定/
   推播訂閱/公開設定/登出/bootstrap/唯讀查詢豁免。前端另以 standalone + 本機
   訂閱 + 通知權限做全屏門檻（standalone 後端無法驗證）。
-- 角色新增 `Officer`（幹部）：`officerGetTodayOrders`（幹部/管理員，固定今日唯讀，
-  不含錢包總額/未繳名單）、`getTempAdminStatus`（幹部/管理員）。
-- `adminSetTempAdminAuthorized`（僅 Admin）：指定/取消幹部臨時管理員授權。
-  臨時管理員（週一至週五、非放假、管理員 10:00 前未活動時 10:00–14:00 自動啟動）
+- 身分選單直接四選一：`adminCreateUser` 與 `adminSetRole` 的 `role` 可為
+  `Student`／`Officer`／`TempAdmin`／`Admin`；傳入 `Teacher` 一律拒絕，
+  舊 Teacher 資料有效身分降為 Student（migration 0007 轉正並清 token）。
+  不能變更自己的身分；最後一位管理員不可降級。
+- `Officer`（幹部）只能唯讀當日訂單：`officerGetTodayOrders`
+  （幹部/臨時管理員/管理員，固定今日，不含錢包總額/未繳名單）、
+  `getTempAdminStatus`（同上）。
+- `TempAdmin`（臨時管理員）未啟動時同幹部唯讀；週一至週五、非放假、
+  管理員 10:00 前未活動時 10:00–14:00 自動啟動。
   可執行日常管理 action，但 `adminSetRole`、`adminSetTempAdminAuthorized`、
   `adminCreateUser`、`adminDeleteUser`、`adminSetUserDisabled`、`adminResetPassword`、
   `adminResetAllData`、`adminRestoreBackup`、`adminExportBackup`、`aiSaveSettings`、
   `adminSaveSettings` 一律 `FORBIDDEN`；寫入操作 audit 另記 `tempAdminAction`。
+- `adminSetTempAdminAuthorized`（僅 Admin）保留相容：`authorized=true` 等同
+  改身分為 `TempAdmin`，`false` 將臨時管理員降回幹部；主入口是身分選單。

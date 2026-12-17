@@ -61,7 +61,7 @@ function taipeiHourOf(iso) {
 
 function resetTestData() {
   const sql = `
-UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1, wallet_balance_cents=0, is_disabled=0, role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END WHERE class_id='demo' AND student_no IN ('01','02','05');
+UPDATE users SET password_hash='${DEFAULT_HASH}', salt='${DEFAULT_SALT}', must_change_password=1, wallet_balance_cents=0, is_disabled=0, role=CASE WHEN student_no='05' THEN 'Admin' ELSE 'Student' END, is_officer=0, temp_admin_authorized=0 WHERE class_id='demo' AND student_no IN ('01','02','05');
 UPDATE users SET wallet_balance_cents=0 WHERE class_id='demo';
 DELETE FROM login_attempts WHERE key LIKE 'pin:%';
 DELETE FROM login_attempts;

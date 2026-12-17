@@ -259,7 +259,7 @@ function headerHtml() {
     <div class="wallet">${esc(u.name || '')}（${esc(u.seatNo || u.studentNo || '')}）· <b>${money(u.walletBalance)}</b>${state.boot?.pureBalanceMode ? ' · 純儲值' : ''}</div>
     <button class="btn secondary refresh-btn" data-action="refresh" aria-label="重新整理">↻ 更新</button></div></header>`;
 }
-function roleLabel(r) { return { Admin: '管理員', Teacher: '師長', Officer: '幹部', Student: '學生' }[r] || r || ''; }
+function roleLabel(r) { return { Admin: '管理員', TempAdmin: '臨時管理員', Officer: '幹部', Student: '學生' }[r] || r || ''; }
 function fmtTaipeiTime(ms) {
   if (!ms) return '尚無紀錄';
   try { return new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms)); }
@@ -274,16 +274,16 @@ function tempAdminStatusHtml(st, { authorized = false } = {}) {
   }
   const reason = { weekend: '今日週末，不啟動臨時管理員。', holiday: '今日放假，不啟動臨時管理員。',
     'admin-used': '管理員今日 10:00 前已使用系統，今日不啟動臨時管理員。',
-    'before-10': '尚未到 10:00；若管理員 10:00 前未使用系統，授權幹部將自動取得臨時管理員至 14:00。',
-    expired: '今日臨時管理員已於 14:00 失效。', 'no-authorized': '尚未指定任何臨時管理員授權幹部。' }[st.reason] || st.reasonLabel || '';
-  return `<p class="status-pill warn">${esc(reason)}</p>${authorized ? '<p class="muted">你已被授權為臨時管理員候選。</p>' : ''}`;
+    'before-10': '尚未到 10:00；若管理員 10:00 前未使用系統，臨時管理員身分者將自動啟動至 14:00。',
+    expired: '今日臨時管理員已於 14:00 失效。', 'no-authorized': '尚未指定任何臨時管理員身分帳號（在帳號頁身分選單直接選「臨時管理員」）。' }[st.reason] || st.reasonLabel || '';
+  return `<p class="status-pill warn">${esc(reason)}</p>${authorized ? '<p class="muted">你的身分是臨時管理員；未啟動時同幹部唯讀當日訂單。</p>' : ''}`;
 }
 function renderOfficer() {
   const d = state.officer;
   const st = d?.tempAdmin || state.boot?.tempAdmin;
-  const head = `<div class="card"><h2>幹部：當日訂單（唯讀）</h2>
+  const head = `<div class="card"><h2>${state.user?.role === 'TempAdmin' ? '臨時管理員' : '幹部'}：當日訂單（唯讀）</h2>
     <p class="muted">只能查閱今天的訂單明細、品項整理、備註與付款/取餐狀態，不能取消、結帳、取餐或做任何管理操作。</p>
-    ${tempAdminStatusHtml(st, { authorized: !!state.user?.tempAdminAuthorized })}
+    ${tempAdminStatusHtml(st, { authorized: state.user?.role === 'TempAdmin' })}
     <button class="btn block" data-action="officer-refresh">重新整理當日訂單</button></div>`;
   if (!d) return head + '<div class="card"><p class="muted">載入中…</p></div>';
   const orders = d.orders || [];
@@ -294,11 +294,12 @@ function renderOfficer() {
     ${orders.map((o) => orderCardHtml(o, { title: `${o.seatNo || o.studentNo || ''} ${o.studentName || ''}`.trim() })).join('') || '<p class="muted">今天尚無訂單。</p>'}</div>`;
 }
 function navHtml() {
-  // 師長僅行事曆＋設定（舊系統 getNavItems）；學生與管理員照舊。
+  // 身分：學生/幹部/臨時管理員/管理員。幹部與臨時管理員（未啟動）有唯讀當日訂單分頁；
+  // 臨時管理員啟動中另顯示管理分頁。
   const role = state.user?.role || '';
-  let tabs;
-  if (role === 'Teacher') tabs = [['calendar', '行事曆'], ['settings', '設定']];
-  else { tabs = [['order', '訂餐'], ['vote', '投票'], ['wallet', '錢包'], ['calendar', '行事曆'], ['settings', '設定']]; if (role === 'Officer') tabs.push(['officer', '幹部']); if (role === 'Admin' || state.boot?.isTempAdmin) tabs.push(['admin', '管理']); }
+  const tabs = [['order', '訂餐'], ['vote', '投票'], ['wallet', '錢包'], ['calendar', '行事曆'], ['settings', '設定']];
+  if (role === 'Officer' || role === 'TempAdmin') tabs.push(['officer', '幹部']);
+  if (role === 'Admin' || state.boot?.isTempAdmin) tabs.push(['admin', '管理']);
   const icons = { order: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>', vote: '<path d="M5 12l4 4L19 6"/>', wallet: '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/>', calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>', settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.5 4.5l2 2M17.5 17.5l2 2M19.5 4.5l-2 2M6.5 17.5l-2 2"/>', admin: '<path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/>', officer: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 9h6M9 13h6M9 17h4"/>' };
   return `<nav class="nav" aria-label="主要導覽">${tabs.map(([id, label]) => `<button data-view="${id}" class="${state.view === id ? 'on' : ''}" aria-current="${state.view === id ? 'page' : 'false'}"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${icons[id] || ''}</svg><span>${label}</span></button>`).join('')}</nav>`;
 }
@@ -327,7 +328,7 @@ async function navigate(view) {
   if (view === 'calendar') { state.calMonth = state.calMonth || taipeiToday().slice(0, 7); const [calendar, leaves] = await Promise.all([api('calendarList', { month: state.calMonth }).catch(loadErr), api('listLeave').catch(() => ({ leaves: [] }))]); state.calendar = calendar; state.myLeaves = leaves; }
   if (view === 'settings') { await refreshPushState(); if (!state.changelog.length) state.changelog = (await api('getChangelog').catch(() => ({ changelog: [] }))).changelog || []; }
   if (view === 'officer') { state.officer = await api('officerGetTodayOrders').catch(loadErr); if (state.officer?.tempAdmin && state.boot) state.boot.tempAdmin = state.officer.tempAdmin; }
-  if (view === 'admin') { if (state.user?.role === 'Officer') { const st = await api('getTempAdminStatus').catch(() => null); if (st && state.boot) { state.boot.tempAdmin = st.tempAdmin; state.boot.isTempAdmin = !!st.isTempAdmin; } if (!state.boot?.isTempAdmin) { toast('臨時管理員權限已失效或尚未啟動。'); state.view = 'officer'; state.officer = await api('officerGetTodayOrders').catch(loadErr); render(); return; } } await loadAdminTab(state.adminTab, { progressive: state.adminTab === 'schedule' }); }
+  if (view === 'admin') { if (state.user?.role === 'Officer' || state.user?.role === 'TempAdmin') { const st = await api('getTempAdminStatus').catch(() => null); if (st && state.boot) { state.boot.tempAdmin = st.tempAdmin; state.boot.isTempAdmin = !!st.isTempAdmin; } if (!state.boot?.isTempAdmin) { toast('臨時管理員權限已失效或尚未啟動。'); state.view = 'officer'; state.officer = await api('officerGetTodayOrders').catch(loadErr); render(); return; } } await loadAdminTab(state.adminTab, { progressive: state.adminTab === 'schedule' }); }
   render();
 }
 function render({ scroll = 'preserve' } = {}) {
@@ -728,7 +729,7 @@ function renderCalendar() {
       <button class="btn secondary" data-action="cal-prev">‹ 上月</button>
       <button class="btn" data-action="cal-add">新增事件</button>
       ${state.user?.role === 'Admin' ? '<button class="btn secondary" data-action="cal-ai">AI 新增</button>' : ''}
-      ${state.user?.role === 'Teacher' ? '' : '<button class="btn secondary" data-action="leave">申請請假</button>'}
+      <button class="btn secondary" data-action="leave">申請請假</button>
       <button class="btn secondary" data-action="cal-next">下月 ›</button>
     </div>` + renderBulletin() + `<div class="card"><div class="row space"><h2 style="margin:0">行事曆</h2><b>${esc(month)}</b></div>
     <div class="cal-grid"><div class="cal-head">日</div><div class="cal-head">一</div><div class="cal-head">二</div><div class="cal-head">三</div><div class="cal-head">四</div><div class="cal-head">五</div><div class="cal-head">六</div>${cells}</div>
@@ -741,7 +742,7 @@ function renderCalendar() {
     ${state.user?.role === 'Admin' ? '<button class="btn secondary" data-action="cal-ai">AI 辨識圖片新增</button>' : ''}
     <button class="btn secondary" data-action="cal-logs">${state.calShowLogs ? '隱藏異動紀錄' : '異動紀錄'}</button></div>
     ${state.calShowLogs ? `<div style="margin-top:8px">${(state.calLogs?.logs || []).map((l) => `<p class="small">${esc(formatTaipeiDateTime(l.createdAt, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))} · ${esc(l.action)} · ${esc(l.detail || '')}</p>`).join('') || '<p class="muted">尚無異動紀錄。</p>'}</div>` : ''}</div>
-  ${state.user?.role === 'Teacher' ? '' : `<div class="card"><h2>請假</h2>
+  ${`<div class="card"><h2>請假</h2>
     <p class="muted">請假需於當日 09:00 前申請；核准後當日訂單自動取消退費。</p>
     <button class="btn secondary" data-action="leave">申請請假</button>
     <h3>我的請假紀錄</h3>
@@ -889,7 +890,7 @@ function renderSettings() {
       : pushSupportState() === 'off' ? '<button class="btn block" data-action="push-toggle" style="margin-top:10px">開啟通知</button>'
       : '<button class="btn secondary block" data-action="guide-notify" style="margin-top:10px">查看開啟方法</button>'}
     <button class="btn danger block" data-action="logout" style="margin-top:8px">登出</button>
-    ${(state.user?.role === 'Officer' || isAdmin) ? `<h3>臨時管理員</h3>${tempAdminStatusHtml(state.boot?.tempAdmin, { authorized: !!state.user?.tempAdminAuthorized })}<p class="muted">最後管理員活動：${esc(fmtTaipeiTime(state.boot?.tempAdmin?.lastAdminActivityAt))}</p>` : ''}
+    ${(['Officer', 'TempAdmin'].includes(state.user?.role) || isAdmin) ? `<h3>臨時管理員</h3>${tempAdminStatusHtml(state.boot?.tempAdmin, { authorized: state.user?.role === 'TempAdmin' })}<p class="muted">最後管理員活動：${esc(fmtTaipeiTime(state.boot?.tempAdmin?.lastAdminActivityAt))}</p>` : ''}
     ${isAdmin ? `<p class="muted" style="margin-top:12px">管理員設定請到「管理」分頁。</p>` : ''}
     <details class="compact-details"><summary>更新日誌</summary>
     ${(state.changelog || []).map((c) => `<p><b>${esc(c.version || '')}</b> ${esc(c.title)}<br><span class="small">${esc(c.body || '')}</span></p>`).join('') || '<p class="muted">尚無更新日誌。</p>'}</details>
@@ -1432,27 +1433,26 @@ function renderAdmin() {
       </div>`;
   } else if (t === 'users' && state.admin.users) {
     const q = (state.userSearch || '').trim().toLowerCase();
-    const users = (state.admin.users.users || []).filter((u) => !q || [u.seatNo, u.studentNo, u.name, u.role].some((x) => String(x || '').toLowerCase().includes(q)));
+    const users = (state.admin.users.users || []).filter((u) => !q || [u.seatNo, u.studentNo, u.name, u.role, roleLabel(u.role)].some((x) => String(x || '').toLowerCase().includes(q)));
     body = `<div class="sticky-toolbar admin-toolbar" aria-label="帳號常用操作">
         <input id="user-search" class="field toolbar-search" type="search" placeholder="搜尋座號、姓名、角色" value="${esc(state.userSearch || '')}" aria-label="搜尋帳號">
         ${q ? '<button class="btn secondary" data-action="user-clear-search">清除</button>' : ''}
         <button class="btn" data-action="jump" data-target="new-user-row">新增帳號</button>
       </div>
       <div class="card"><h2>帳號管理</h2>
-      <h3>臨時管理員（幹部授權）</h3>
+      <h3>臨時管理員身分</h3>
       ${tempAdminStatusHtml(state.admin.users.tempAdmin)}
-      <p class="muted">授權幹部：${esc((state.admin.users.users || []).filter((u) => u.role === 'Officer' && u.tempAdminAuthorized).map((u) => `${u.seatNo || u.studentNo} ${u.name}`).join('、') || '尚未指定')} · 最後管理員活動：${esc(fmtTaipeiTime(state.admin.users.tempAdmin?.lastAdminActivityAt))}</p>
-      <p class="muted">規則：週一至週五若管理員 10:00 前未使用系統（放假日不啟動），授權幹部 10:00–14:00 自動取得臨時管理員（可日常管理，不可改角色/授權、刪帳號、清除/還原、改敏感設定）。</p>
+      <p class="muted">臨時管理員：${esc((state.admin.users.users || []).filter((u) => u.role === 'TempAdmin').map((u) => `${u.seatNo || u.studentNo} ${u.name}`).join('、') || '尚未指定')} · 最後管理員活動：${esc(fmtTaipeiTime(state.admin.users.tempAdmin?.lastAdminActivityAt))}</p>
+      <p class="muted">直接在下方身分選單選「臨時管理員」即可（新增帳號也可直接選）。規則：週一至週五若管理員 10:00 前未使用系統（放假日不啟動），臨時管理員 10:00–14:00 自動啟動（可日常管理，不可改身分、刪帳號、清除/還原、改敏感設定）；未啟動時同幹部唯讀當日訂單。幹部只能唯讀當日訂單。</p>
       <p><b>全班錢包總餘額：${money(state.admin.users.totalWalletBalance)}</b> <span class="muted">（${esc(state.admin.users.nonzeroWalletCount ?? 0)} / ${esc(state.admin.users.walletAccountCount ?? 0)} 個帳號有餘額）</span></p>
-      <div class="row scroll-anchor" id="new-user-row"><input id="nu-no" class="field" placeholder="座號" style="flex:1"><input id="nu-name" class="field" placeholder="姓名" style="flex:1"><input id="nu-pw" class="field" type="password" placeholder="初始密碼（至少 8 字元）" style="flex:1"><select id="nu-role" class="field" style="flex:1"><option value="Student">學生</option><option value="Officer">幹部</option><option value="Teacher">師長</option><option value="Admin">管理員</option></select><button class="btn" data-action="add-user">新增帳號</button></div>
+      <div class="row scroll-anchor" id="new-user-row"><input id="nu-no" class="field" placeholder="座號" style="flex:1"><input id="nu-name" class="field" placeholder="姓名" style="flex:1"><input id="nu-pw" class="field" type="password" placeholder="初始密碼（至少 8 字元）" style="flex:1"><select id="nu-role" class="field" style="flex:1" aria-label="身分"><option value="Student">學生</option><option value="Officer">幹部</option><option value="TempAdmin">臨時管理員</option><option value="Admin">管理員</option></select><button class="btn" data-action="add-user">新增帳號</button></div>
       <p class="muted">新增帳號時由管理員設定初始密碼；若要讓學生用預設密碼登入，可用「重設密碼」將其密碼重設為預設密碼 lunch1234（下次登入需重新設定）。${q ? `目前顯示 ${esc(users.length)} 個符合帳號。` : ''}</p>
       <table class="tbl"><tr><th>座號</th><th>姓名</th><th>角色</th><th>錢包</th><th></th></tr>
-      ${users.map((u) => `<tr><td>${esc(u.seatNo || u.studentNo)}</td><td>${esc(u.name)}${u.dutyExempt ? '（免值日）' : ''}${u.isDisabled ? ' <span class="badge bad">停用</span>' : ''}</td><td>${esc(roleLabel(u.role))}${u.tempAdminAuthorized ? ' <span class="badge">臨時授權</span>' : ''}</td><td>${money(u.walletBalance)}</td>
+      ${users.map((u) => `<tr><td>${esc(u.seatNo || u.studentNo)}</td><td>${esc(u.name)}${u.dutyExempt ? '（免值日）' : ''}${u.isDisabled ? ' <span class="badge bad">停用</span>' : ''}</td><td>${esc(roleLabel(u.role))}</td><td>${money(u.walletBalance)}</td>
         <td><button class="btn secondary" data-action="topup" data-id="${esc(u.id)}">儲值</button>
         <button class="btn secondary" data-action="manual-balance" data-id="${esc(u.id)}">調帳</button>
         <button class="btn secondary" data-action="reset-pw" data-id="${esc(u.id)}">重設密碼</button>
-        <select data-role-select="${esc(u.id)}" class="field role-select" aria-label="角色">${['Student', 'Officer', 'Teacher', 'Admin'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${roleLabel(r)}</option>`).join('')}</select>
-        ${u.role === 'Officer' ? `<button class="btn secondary" data-action="temp-admin-auth" data-id="${esc(u.id)}" data-on="${u.tempAdminAuthorized ? 0 : 1}">${u.tempAdminAuthorized ? '取消臨時授權' : '授權臨時管理員'}</button>` : ''}
+        <select data-role-select="${esc(u.id)}" class="field role-select" aria-label="身分">${['Student', 'Officer', 'TempAdmin', 'Admin'].map((r) => `<option value="${r}" ${u.role === r ? 'selected' : ''}>${roleLabel(r)}</option>`).join('')}</select>
         <button class="btn secondary" data-action="duty-exempt" data-id="${esc(u.id)}" data-on="${u.dutyExempt ? 0 : 1}">${u.dutyExempt ? '取消免值日' : '免值日'}</button>
         <button class="btn secondary" data-action="toggle-user" data-id="${esc(u.id)}" data-on="${u.isDisabled ? 1 : 0}">${u.isDisabled ? '啟用' : '停用'}</button>
         <button class="btn danger" data-action="del-user" data-id="${esc(u.id)}">刪除</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted">找不到符合的帳號。</td></tr>'}</table></div>`;
@@ -1777,11 +1777,6 @@ document.addEventListener('click', async (e) => {
   const a = act.dataset.action;
   try {
     if (a === 'officer-refresh') { state.officer = await api('officerGetTodayOrders'); if (state.boot && state.officer?.tempAdmin) state.boot.tempAdmin = state.officer.tempAdmin; render(); }
-    else if (a === 'temp-admin-auth') {
-      await api('adminSetTempAdminAuthorized', { userId: act.dataset.id, authorized: act.dataset.on === '1' });
-      toast(act.dataset.on === '1' ? '已授權為臨時管理員候選。' : '已取消臨時管理員授權。');
-      state.admin.users = await api('adminListUsers'); render();
-    }
     else if (a === 'gate-recheck') { const st = await recheckGate(); toast(st.ok ? '設定完成，歡迎使用訂餐通！' : '尚未完成，請依畫面步驟完成兩項設定。'); }
     else if (a === 'guide-install') openGuide('install');
     else if (a === 'guide-notify') openGuide('notify');
@@ -1921,7 +1916,7 @@ document.addEventListener('click', async (e) => {
       toast('帳號已建立。'); await loadAdminTab('users'); render();
     }
     else if (a === 'reset-pw') { const r = await api('adminResetPassword', { userId: act.dataset.id }); toast(r.message || '已重設為預設密碼，該同學下次登入需重新設定。'); }
-    else if (a === 'toggle-role') { await api('adminSetRole', { userId: act.dataset.id, role: act.dataset.role }); toast('角色已更新。'); await loadAdminTab('users'); render(); }
+    else if (a === 'toggle-role') { await api('adminSetRole', { userId: act.dataset.id, role: act.dataset.role }); toast('身分已更新。'); await loadAdminTab('users'); render(); }
     else if (a === 'toggle-user') { await api('adminSetUserDisabled', { userId: act.dataset.id, disabled: act.dataset.on === '0' }); toast('已更新。'); await loadAdminTab('users'); render(); }
     else if (a === 'topup' || a === 'v-topup') {
       const userId = act.dataset.id || act.dataset.user; const amt = Number(prompt('儲值金額（元）', '100')); if (!amt || amt <= 0) return;
@@ -2171,7 +2166,7 @@ window.addEventListener('focus', () => { if (state.user && !state.user.mustChang
 document.addEventListener('change', async (e) => {
   const sel = e.target.closest('[data-role-select]');
   if (!sel) return;
-  try { await api('adminSetRole', { userId: sel.dataset.roleSelect, role: sel.value }); toast('角色已更新。'); await loadAdminTab('users'); render(); }
+  try { await api('adminSetRole', { userId: sel.dataset.roleSelect, role: sel.value }); toast('身分已更新。'); await loadAdminTab('users'); render(); }
   catch (err) { toast(err.message); await loadAdminTab('users'); render(); }
 });
 let menuSearchTimer = null;

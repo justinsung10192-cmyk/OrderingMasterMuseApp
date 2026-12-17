@@ -1,6 +1,6 @@
-// 幹部（Officer）與臨時管理員權限（2026-12-16）
+// 幹部（Officer）與臨時管理員（TempAdmin）身分權限（2026-12-16，2026-12-17 改為直接身分）
 // 規則（Asia/Taipei）：週一至五、非放假日，若當天 00:00–10:00 無任何 Admin 使用系統，
-// 10:00 起「臨時管理員授權人」（限幹部）取得臨時管理員權限，至當天 14:00 自動失效。
+// 10:00 起「臨時管理員」身分者取得臨時管理員權限，至當天 14:00 自動失效；未啟動時同幹部唯讀。
 // 啟動後 Admin 上線不提前收回。後端以伺服器時間判定，不靠前端。
 import { qOne, qAll, qRun, audit } from './db.js';
 import { sendPushToUser, pushConfigured } from './push.js';
@@ -28,7 +28,7 @@ export function tempAdminDecision({ nowMs, isHoliday = false, adminUsedBefore10 
   const base = { date: p.date, weekday: p.weekday, startHour: TEMP_ADMIN_START_HOUR, endHour: TEMP_ADMIN_END_HOUR };
   if (p.weekday === 0 || p.weekday === 6) return { ...base, active: false, reason: 'weekend', reasonLabel: '週末不啟動臨時管理員' };
   if (isHoliday) return { ...base, active: false, reason: 'holiday', reasonLabel: '放假日不啟動臨時管理員' };
-  if (!hasAuthorized) return { ...base, active: false, reason: 'no-authorized', reasonLabel: '尚未指定臨時管理員授權人' };
+  if (!hasAuthorized) return { ...base, active: false, reason: 'no-authorized', reasonLabel: '尚未指定臨時管理員身分帳號' };
   if (adminUsedBefore10) return { ...base, active: false, reason: 'admin-used', reasonLabel: '管理員已在今天 10:00 前使用系統，不啟動' };
   if (p.hour < TEMP_ADMIN_START_HOUR) return { ...base, active: false, reason: 'before-10', reasonLabel: '未到 10:00，若管理員未使用將於 10:00 啟動' };
   if (p.hour >= TEMP_ADMIN_END_HOUR) return { ...base, active: false, reason: 'expired', reasonLabel: '今日臨時管理員權限已於 14:00 失效' };
@@ -63,7 +63,7 @@ export async function evaluateTempAdmin(db, env, classId, nowMs = Date.now()) {
   const [holiday, activity, authorized, admins, grant] = await Promise.all([
     qOne(db, 'SELECT id FROM holidays WHERE class_id = ? AND holiday_date = ?', [classId, p.date]),
     qOne(db, 'SELECT * FROM admin_activity_days WHERE class_id = ? AND activity_date = ?', [classId, p.date]),
-    qAll(db, "SELECT id FROM users WHERE class_id = ? AND (role = 'Officer' OR is_officer = 1) AND temp_admin_authorized = 1 AND is_disabled = 0", [classId]),
+    qAll(db, "SELECT id FROM users WHERE class_id = ? AND role = 'Student' AND is_officer = 1 AND temp_admin_authorized = 1 AND is_disabled = 0", [classId]),
     qAll(db, "SELECT id FROM users WHERE class_id = ? AND role = 'Admin' AND is_disabled = 0", [classId]),
     qOne(db, 'SELECT * FROM temp_admin_grants WHERE class_id = ? AND grant_date = ?', [classId, p.date]),
   ]);
@@ -83,7 +83,7 @@ export async function evaluateTempAdmin(db, env, classId, nowMs = Date.now()) {
     if (res.meta?.changes) {
       await audit(db, classId, 'system', 'tempAdminActivated', 'class', classId, { date: p.date, expiresAt, authorizedCount: authorized.length });
       await notifyUsers(db, env, [...authorized.map((u) => u.id), ...admins.map((u) => u.id)], {
-        title: '臨時管理員權限已啟動', body: '管理員今天 10:00 前未使用系統，授權幹部取得臨時管理員權限至 14:00。', url: '/',
+        title: '臨時管理員權限已啟動', body: '管理員今天 10:00 前未使用系統，臨時管理員身分者取得權限至 14:00。', url: '/',
       });
     }
   }
@@ -107,7 +107,7 @@ export async function evaluateTempAdmin(db, env, classId, nowMs = Date.now()) {
 }
 
 export function isTempAdminUser(user, status) {
-  return Boolean(status?.active && user?.role === 'Officer' && Number(user?.temp_admin_authorized) === 1 && !user?.is_disabled);
+  return Boolean(status?.active && user?.role === 'TempAdmin' && Number(user?.temp_admin_authorized) === 1 && !user?.is_disabled);
 }
 
 // 臨時管理員不可執行的敏感操作
