@@ -33,7 +33,7 @@ export const QUARTERLY_FIRST = { year: 2027, quarter: 1 }; // 季回顧啟用下
 // 預覽開關（2026-12-23 使用者要求先預覽）：僅座號 05 看得到 2026 Q4 季回顧預覽
 // （數據 2026-10-01 至 2026-12-22），其他帳號後端不回。使用者看完決定去留：
 // 移除方式 = 把 enabled 改 false（或整段刪除並移除 handlers 的預覽分支）。
-export const QUARTERLY_PREVIEW = { enabled: true, seatNo: '05', startDate: '2026-10-01', dataEndDate: '2026-12-22' };
+export const QUARTERLY_PREVIEW = { enabled: false, seatNo: '05', startDate: '2026-10-01', dataEndDate: '2026-12-22' };
 export function isQuarterlyPreviewUser(user) {
   return QUARTERLY_PREVIEW.enabled && user
     && (String(user.seat_no || '') === QUARTERLY_PREVIEW.seatNo

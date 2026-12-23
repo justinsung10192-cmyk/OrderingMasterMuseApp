@@ -443,3 +443,9 @@
   臨時非 05 帳號（座號 99）`getQuarterlyReport=null`、bootstrap 無季回顧、
   年度 2026 正常，測完硬刪除殘留 0、users 回 40。05 正式登入未驗（不改其密碼，
   本機已驗 05 預覽/非 05 擋下）；真機動畫與渲染待使用者實測。
+- 預覽移除（2026-12-23 使用者看完預覽後指示）：`QUARTERLY_PREVIEW.enabled=false`，
+  05 亦不再顯示季回顧；正式季回顧 2027-03-25（2027 Q1，數據至 3/24）自動出現。
+  Worker 重新部署（etag 29e41f5b…，plain_text vars/D1/VAPID secrets/Cron 保留），
+  前端無變更、sw 維持 v22。測試季回顧 32/32、年度 14/14、validate 176/176；
+  線上 health ok，臨時帳號 `getQuarterlyReport=null`、bootstrap 無季回顧，
+  測完硬刪除殘留 0、users 回 40。

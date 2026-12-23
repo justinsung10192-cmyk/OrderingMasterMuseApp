@@ -21,7 +21,7 @@ check('2027-09-30 Q3 窗口末日', quarterWindowAt(taipeiLocalToMs('2027-09-30'
 check('2027-12-25 Q4 窗口（2027 起照常）', quarterWindowAt(taipeiLocalToMs('2027-12-25', '12:00'))?.quarter === 4);
 check('quarterFor 2 月季不存在、Q1 月份正確', quarterFor(2027, 1).months.join() === '1,2,3');
 // 預覽開關：僅 05
-check('預覽僅座號 05', isQuarterlyPreviewUser({ seat_no: '05' }) && !isQuarterlyPreviewUser({ seat_no: '06' }) && !isQuarterlyPreviewUser(null));
+check('預覽已關閉（05 亦拿不到，2026-12-23 使用者看完移除）', !isQuarterlyPreviewUser({ seat_no: '05' }) && !isQuarterlyPreviewUser({ seat_no: '06' }) && !isQuarterlyPreviewUser(null));
 check('預覽範圍 2026-10-01 至 12-22', previewQuarter().startDate === '2026-10-01' && previewQuarter().dataEndDate === '2026-12-22' && previewQuarter().preview === true);
 
 // 遲交判定
