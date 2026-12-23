@@ -419,3 +419,27 @@
   品項整理蝦米便當（大小：大）合併為 ×20（原 ×17＋×3）、總份數 35、
   總額 $2,575 不變；跨日截止臨時場次（12/24 訂餐、12/23 21:00 截止）
   建立/儲存正確後已刪除。exception 379/379。
+
+## 年度退場＋季回顧窗口制同步（2026-12-23）
+
+- GitHub：`ffac90bb776eca06618000d9ef7428801f03f4ae`（9 檔：quarterly-report 新模組、
+  handlers-core/index、frontend app/styles/sw、季回顧測試、push-gate 測試、API 文件）。
+- Worker：`ordering-master-api` 已部署（esbuild bundle、plain_text vars＋D1、
+  `keep_bindings:["secret_text"]` VAPID 三 secret 保留、Cron `0 * * * *` 確認仍在）。
+  無 migration（季回顧動態計算，不用新表）。
+- Pages：GitHub 連動部署，線上 sw `ordering-master-v22`，app.js md5 與本機一致。
+- 內容：年度回顧至 2026-12-31 後退場（後端回 null，快照表保留）；季回顧窗口制
+  （當季最後月 25 號公布、數據至 24 號、月底結束），2027 Q1 起，2026 Q4 不公布；
+  遲交排名（百分位綜合分）＋補單排名（audit `created` 標記＋歷史推定）；
+  不含取餐率/取消次數；Wrapped 動畫（轉場/數字滾動/逐列浮現/長條生長/漸層流動，
+  reduced-motion 關閉）。
+- 預覽：僅座號 05 看得到 2026 Q4 季回顧預覽（2026-10-01 至 12-22，標明預覽，
+  年度保留並存），開關 `QUARTERLY_PREVIEW`，移除改 `enabled:false`。
+- 測試：季回顧 32/32、年度 14/14、validate 176/176、security 47/47、
+  exception 379/379、靜態/push-gate/session-modal/scroll PASS；
+  officer 48 通過 4 失敗（測試當下週三 10:32 臨時管理員窗口啟動中，
+  與本次變更無關的時間相依失敗）。
+- 線上驗證：health ok、CORS 正式 origin 有 ACAO/惡意 origin 無；
+  臨時非 05 帳號（座號 99）`getQuarterlyReport=null`、bootstrap 無季回顧、
+  年度 2026 正常，測完硬刪除殘留 0、users 回 40。05 正式登入未驗（不改其密碼，
+  本機已驗 05 預覽/非 05 擋下）；真機動畫與渲染待使用者實測。
