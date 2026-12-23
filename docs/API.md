@@ -15,7 +15,9 @@
 | `changePassword` | S | 舊密碼驗證；新密碼 ≥8 且不可等於預設密碼；回傳新 token |
 | `logout` | S | 銷毀目前 token |
 | `getMe` | S | 目前登入者＋班級設定 |
-| `getBootstrap` | S | 場次（前後 7/21 天，上限 200 筆）、我的訂單（上限 100 筆）、店家、投票、放假、公告 |
+| `getBootstrap` | S | 場次（前後 7/21 天，上限 200 筆）、我的訂單（上限 100 筆）、店家、投票、放假、公告、`reviewMode`/`annualReport`/`quarterlyReport`（見回顧章節） |
+| `getAnnualReport` | S | 本人年度回顧；2026-12-31 過完後回 `null`（退場） |
+| `getQuarterlyReport` | S | 本人季回顧；僅公布窗口（或座號 05 預覽）回傳，否則 `null` |
 | `getSession` | S | 單一場次＋菜單＋我的訂單 |
 
 ## 訂單／錢包／核銷／投票／菜單
@@ -27,7 +29,7 @@
 | `deleteOrder` | S | 取消訂單並退款（軟刪除） |
 | `adminCancelOrder` | A | 管理員取消指定訂單並退款 |
 | `adminGetOrderContext` | A | 管理員補單上下文 |
-| `adminEditOrder` | A | 管理員補單／改單（不受截止限制） |
+| `adminEditOrder` | A | 管理員補單／改單（不受截止限制）；audit detail 帶 `created:true/false` 區分新建（補單）/改單 |
 | `getWalletHistory` | S | 交易紀錄分頁（`offset`，每頁 50 筆）＋我的訂單 |
 | `adminTopUp` | A | 儲值（只抵已截止場次欠單，剩餘入錢包） |
 | `adminSettleCash` | A | 現金結清（優先以錢包餘額抵欠費） |
@@ -124,3 +126,37 @@
   `adminSaveSettings` 一律 `FORBIDDEN`；寫入操作 audit 另記 `tempAdminAction`。
 - `adminSetTempAdminAuthorized`（僅 Admin）保留相容：`authorized=true` 等同
   改身分為 `TempAdmin`，`false` 將臨時管理員降回幹部；主入口是身分選單。
+
+## 回顧：年度退場＋季回顧（2026-12-23）
+
+- 年度回顧顯示至 2026-12-31 23:59（Asia/Taipei），2027-01-01 起公布欄入口消失、
+  `getAnnualReport` 與 bootstrap `annualReport` 後端回 `null`。快照表
+  `user_annual_reports` 保留不刪（備份/還原相容）。
+- 季回顧窗口制：當季最後一個月 **25 號公布、數據結算至 24 號（含）、月底結束消失**
+  （1-3 月季：3/25-3/31，數據至 3/24；4-6 月 6/25-6/30 至 6/24；7-9 月 9/25-9/30
+  至 9/24；10-12 月 12/25-12/31 至 12/24）。非窗口期間不顯示入口、後端不回。
+  季回顧自 **2027 Q1（2027-03-25）** 才開始；2026 Q4 不公布（12/25-12/31 只看年度），
+  2027-01-01 至 2027-03-24 無任何回顧。啟用下限常數 `QUARTERLY_FIRST`。
+- 預覽開關 `QUARTERLY_PREVIEW`（`worker/src/quarterly-report.js`）：僅座號 05
+  看得到 2026 Q4 季回顧預覽（數據 2026-10-01 至 2026-12-22，標明「預覽」，
+  年度回顧保留並存）；其他帳號後端不回。移除方式：`enabled:false` 或刪預覽分支。
+- 季回顧內容：本人訂餐次數/天數/總消費/平均每單/份數、最常店家與餐點（次數金額）、
+  季內 3 個月趨勢、星期分布、最活躍月/星期、與全班平均比較；
+  排名：訂餐次數/總消費/訂餐天數/熱門店家/熱門品項 Top 5（座號+姓名+數值，同分同名次）。
+  **不含取餐率、取消次數**（使用者指定移除）。本人詳細只看自己；未完成首次設定不顯示
+  （路由層 `MUST_CHANGE_PASSWORD` 統一擋）。
+- 飯錢遲交排名（使用者明確要求公開座號+姓名）：該季（結算至 24 號）未刪除訂單中，
+  訂餐日當天結束前未付清者為遲交。付清時間以 `transactions` 對該 order 的付款類交易
+  最後一筆判定（Cash 部分繳費/儲值抵欠款、Wallet 現金結清錢包抵扣；排除下單寫入的
+  Cash「現金未繳」標記、Refund、Treat、TopUp）；查不到付款交易但狀態已付清
+  （純現金結清不寫交易）用 `orders.updated_at`；仍未付清天數算到數據截止日。
+  三面向：欠費次數（遲交筆數）、欠費時間（每筆「付清日-訂餐日」天數加總）、
+  欠費金額（遲交訂單未付金額加總：仍未付者計目前未付額，已付清但曾遲交者以
+  總額-請客折抵近似付清前未付額）。
+  **綜合分 =（欠費次數百分位 + 欠費時間百分位 + 欠費金額百分位）/ 3**；
+  百分位 =（小於自己人數 + 0.5×等於自己人數）/ 全班人數 × 100。
+  UI 顯示公式與三項原始數字，Top 10 + 本人名次。
+- 補單排名：補單 = 管理員透過 `adminEditOrder` 為學生**新增**的訂單。
+  2026-12-23 起 audit detail 帶 `created:true/false` 精確區分；歷史紀錄（detail 只有
+  seatNo）以「audit 時間與訂單 `created_at` 相差 5 分鐘內且操作者非訂單本人」推定。
+  歸屬以場次 `order_date` 在統計範圍內判定，同一訂單只計一次。Top 10 + 本人名次。

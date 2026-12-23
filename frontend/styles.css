@@ -430,3 +430,50 @@ body.modal-open{overflow:hidden}
 .gate-item-head h3{margin:0}
 .gate-badge{border-radius:999px;padding:6px 12px;font-weight:900;font-size:14px;background:#fef0c7;color:#92580a;white-space:nowrap}
 .gate-item.done .gate-badge{background:var(--accent-soft);color:var(--accent)}
+
+/* Wrapped 高級動畫（2026-12-23）：克制、純 CSS、尊重 reduced-motion */
+.wrapped-card{background-size:180% 180%;animation:wrapped-in .45s cubic-bezier(.22,.9,.3,1),wrapped-flow 16s ease-in-out infinite alternate}
+@keyframes wrapped-flow{from{background-position:0% 0%}to{background-position:100% 100%}}
+.wrapped-card::before{animation:wrapped-glow 11s ease-in-out infinite alternate}
+.wrapped-card::after{animation:wrapped-glow 14s ease-in-out infinite alternate-reverse}
+@keyframes wrapped-glow{from{transform:translate(0,0) scale(1);opacity:.75}to{transform:translate(-34px,26px) scale(1.14);opacity:1}}
+.wrapped-backdrop{animation:wrapped-fade .3s ease}
+@keyframes wrapped-fade{from{opacity:0}to{opacity:1}}
+.wrapped-body.slide-next{animation:wrapped-slide-next .5s cubic-bezier(.22,.9,.3,1)}
+.wrapped-body.slide-prev{animation:wrapped-slide-prev .5s cubic-bezier(.22,.9,.3,1)}
+@keyframes wrapped-slide-next{from{opacity:0;transform:translateX(42px) scale(.992)}to{opacity:1;transform:none}}
+@keyframes wrapped-slide-prev{from{opacity:0;transform:translateX(-42px) scale(.992)}to{opacity:1;transform:none}}
+.wrapped-body>*{animation:wrapped-rise .55s cubic-bezier(.22,.9,.3,1) both}
+.wrapped-body>*:nth-child(1){animation-delay:.02s}.wrapped-body>*:nth-child(2){animation-delay:.09s}
+.wrapped-body>*:nth-child(3){animation-delay:.16s}.wrapped-body>*:nth-child(4){animation-delay:.23s}
+.wrapped-body>*:nth-child(5){animation-delay:.3s}.wrapped-body>*:nth-child(6){animation-delay:.37s}
+.wrapped-body>*:nth-child(n+7){animation-delay:.44s}
+@keyframes wrapped-rise{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+.wrapped-lb li,.w-list p,.w-summary p,.w-grid div{animation:wrapped-rise .5s cubic-bezier(.22,.9,.3,1) both}
+.wrapped-lb li:nth-child(1),.w-list p:nth-child(1),.w-summary p:nth-child(1),.w-grid div:nth-child(1){animation-delay:.14s}
+.wrapped-lb li:nth-child(2),.w-list p:nth-child(2),.w-summary p:nth-child(2),.w-grid div:nth-child(2){animation-delay:.22s}
+.wrapped-lb li:nth-child(3),.w-list p:nth-child(3),.w-summary p:nth-child(3),.w-grid div:nth-child(3){animation-delay:.3s}
+.wrapped-lb li:nth-child(4),.w-list p:nth-child(4),.w-summary p:nth-child(4),.w-grid div:nth-child(4){animation-delay:.38s}
+.wrapped-lb li:nth-child(5),.w-list p:nth-child(5),.w-summary p:nth-child(5){animation-delay:.46s}
+.wrapped-lb li:nth-child(6),.w-summary p:nth-child(6){animation-delay:.54s}
+.wrapped-lb li:nth-child(7),.w-summary p:nth-child(7){animation-delay:.62s}
+.wrapped-lb li:nth-child(n+8){animation-delay:.7s}
+.w-bar i{transform-origin:left center;animation:wrapped-bar .85s cubic-bezier(.22,.9,.3,1) both}
+.w-bar-row:nth-child(2) .w-bar i{animation-delay:.08s}.w-bar-row:nth-child(3) .w-bar i{animation-delay:.16s}
+.w-bar-row:nth-child(4) .w-bar i{animation-delay:.24s}.w-bar-row:nth-child(5) .w-bar i{animation-delay:.32s}
+.w-bar-row:nth-child(6) .w-bar i{animation-delay:.4s}.w-bar-row:nth-child(n+7) .w-bar i{animation-delay:.48s}
+@keyframes wrapped-bar{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.wrapped-progress span{position:relative;overflow:hidden}
+.wrapped-progress span.on{animation:wrapped-progress .55s cubic-bezier(.22,.9,.3,1) both}
+@keyframes wrapped-progress{from{box-shadow:inset 0 0 0 99px rgba(255,255,255,.0);opacity:.55}to{opacity:1}}
+.w-big{text-shadow:0 10px 34px rgba(0,0,0,.22)}
+.w7 .w-summary{animation:wrapped-summary .7s cubic-bezier(.22,.9,.3,1) both}
+@keyframes wrapped-summary{from{opacity:0;transform:translateY(22px) scale(.975)}to{opacity:1;transform:none}}
+.wrapped-entry{transition:transform .35s cubic-bezier(.22,.9,.3,1),box-shadow .35s ease}
+.wrapped-entry:active{transform:scale(.992)}
+@media (prefers-reduced-motion:reduce){
+ .wrapped-card,.wrapped-card::before,.wrapped-card::after,.wrapped-backdrop,
+ .wrapped-body,.wrapped-body>*,.wrapped-lb li,.w-list p,.w-summary p,.w-grid div,
+ .w-bar i,.wrapped-progress span.on,.w7 .w-summary{animation:none!important}
+ .wrapped-entry{transition:none}
+}

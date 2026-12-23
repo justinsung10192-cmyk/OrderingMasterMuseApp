@@ -41,7 +41,7 @@ const PUSH_GATE_EXEMPT = new Set([
   'pushSubscribe', 'pushUnsubscribe', 'updateProfile', 'changePassword',
   // 唯讀查詢
   'getSession', 'getVotes', 'getWalletHistory', 'debtList', 'calendarList', 'calendarLogs',
-  'listLeave', 'listRecommendations', 'getChangelog', 'getAnnualReport',
+  'listLeave', 'listRecommendations', 'getChangelog', 'getAnnualReport', 'getQuarterlyReport',
   'adminGetWeekSchedule', 'adminCatalog', 'adminGetDashboard', 'adminGetDaySummary',
   'adminGetActivityLog', 'adminListUsers', 'adminGetSettings', 'adminGetOverdueList',
   'adminGetDailyMenus', 'adminGetTreatSessions', 'adminListLeave', 'adminGetPushStatus',

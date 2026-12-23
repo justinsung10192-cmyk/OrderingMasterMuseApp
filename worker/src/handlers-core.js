@@ -14,6 +14,7 @@ import { createSession, destroySession, bumpAuthVersion, checkLoginLock, recordL
 import { recordAdminActivity, evaluateTempAdmin, isTempAdminUser } from './roles.js';
 import { settleOrder, refundOrder, topUp, settleCash, withConflictRetry } from './money.js';
 import { loadAnnualReportFull, computeDynamicAnnualReportFull } from './annual-report.js';
+import { reviewModeAt, computeQuarterlyReportFull, isQuarterlyPreviewUser, previewQuarter } from './quarterly-report.js';
 
 const CLASS_ID = 'demo';
 const VOTES_PER_WEEK = 3; // 預設值；實際上限讀 classes.votes_per_week（管理設定）
@@ -186,6 +187,8 @@ export const coreActions = {
   // 本人年度訂餐報告：user 一律取登入身分，忽略前端傳入的 userId（防越權偷看）。
   // 有 year：該年快照優先，無快照由現有 orders 動態計算；無 year：最新快照，無快照動態計算今年。
   async getAnnualReport(data, ctx) {
+    // 年度回顧退場（2026-12-23 使用者指示）：2026-12-31 過完後後端不再回年度報告。
+    if (reviewModeAt() !== 'annual') return null;
     let year = null;
     if (data.year !== undefined && data.year !== null && data.year !== '') {
       year = reqInt(data.year, 2000, 2100, '年度');
@@ -194,6 +197,15 @@ export const coreActions = {
     if (snapshot) return snapshot;
     const targetYear = year || Number(taipeiDateString().slice(0, 4));
     return computeDynamicAnnualReportFull(ctx.db, ctx.classId, ctx.user.id, targetYear);
+  },
+  // 季回顧窗口制（當季最後月 25 號公布、數據至 24 號、月底結束；2027 Q1 起）：
+  // 非窗口期間後端不回；僅預覽座號 05 例外回 2026 Q4 預覽（見 QUARTERLY_PREVIEW）。
+  async getQuarterlyReport(_data, ctx) {
+    if (reviewModeAt() === 'quarterly') return computeQuarterlyReportFull(ctx.db, ctx.classId, ctx.user.id);
+    if (isQuarterlyPreviewUser(ctx.user)) {
+      return computeQuarterlyReportFull(ctx.db, ctx.classId, ctx.user.id, Date.now(), { quarter: previewQuarter() });
+    }
+    return null;
   },
   async getBootstrap(_data, ctx) {
     const user = ctx.user, classId = user.class_id;
@@ -204,7 +216,9 @@ export const coreActions = {
     const from = new Date(today + 'T00:00:00Z'); from.setUTCDate(from.getUTCDate() - 7);
     const sessionFrom = today;
     const to = new Date(today + 'T00:00:00Z'); to.setUTCDate(to.getUTCDate() + 21);
-    const [sessions, myOrders, stores, myVotes, allVotes, holidays, announcement, annualReport] = await Promise.all([
+    const reviewMode = reviewModeAt();
+    const quarterlyPreview = reviewMode !== 'quarterly' && isQuarterlyPreviewUser(user);
+    const [sessions, myOrders, stores, myVotes, allVotes, holidays, announcement, annualReport, quarterlyReport] = await Promise.all([
       qAll(ctx.db, `SELECT s.*, st.name AS store_name, st.is_active AS store_is_active,
           (SELECT COUNT(*) FROM menu_items mi WHERE mi.class_id = s.class_id AND mi.store_id = s.store_id AND mi.is_deleted = 0 AND mi.is_active = 1 AND (mi.menu_date = '1970-01-01' OR mi.menu_date = s.order_date)) AS menu_count,
           EXISTS (SELECT 1 FROM holidays h WHERE h.class_id = s.class_id AND h.holiday_date = s.order_date) AS is_holiday
@@ -219,8 +233,13 @@ export const coreActions = {
       qAll(ctx.db, 'SELECT store_id FROM votes WHERE class_id = ? AND week_label = ?', [classId, voteWeek]),
       qAll(ctx.db, 'SELECT holiday_date FROM holidays WHERE class_id = ? AND holiday_date >= ? AND holiday_date <= ?', [classId, from.toISOString().slice(0, 10), to.toISOString().slice(0, 10)]),
       getSetting(ctx.db, classId, 'announcement', ''),
-      // 本人最新年度報告快照（公布欄顯示）；無快照時 null，前端改呼叫 getAnnualReport 動態計算
-      loadAnnualReportFull(ctx.db, classId, user.id),
+      // 年度回顧：僅 2026-12-31 前；季回顧：公布窗口，或座號 05 預覽（與年度並存）
+      reviewMode === 'annual' ? loadAnnualReportFull(ctx.db, classId, user.id) : Promise.resolve(null),
+      reviewMode === 'quarterly'
+        ? computeQuarterlyReportFull(ctx.db, classId, user.id).catch(() => null)
+        : quarterlyPreview
+          ? computeQuarterlyReportFull(ctx.db, classId, user.id, Date.now(), { quarter: previewQuarter() }).catch(() => null)
+          : Promise.resolve(null),
     ]);
     // 單一查詢取場次菜單（舊系統 getBootstrap 不含菜單；場次詳情另由 getSession 取）
     const tally = {};
@@ -229,7 +248,8 @@ export const coreActions = {
       ? await evaluateTempAdmin(ctx.db, ctx.env, classId).catch(() => null) : null;
     return {
       user: publicUser(user), isAdmin: user.role === 'Admin' || isTempAdminUser(user, tempAdmin),
-      isTempAdmin: isTempAdminUser(user, tempAdmin), tempAdmin, pureBalanceMode, announcement, annualReport,
+      isTempAdmin: isTempAdminUser(user, tempAdmin), tempAdmin, pureBalanceMode, announcement,
+      reviewMode, annualReport, quarterlyReport, quarterlyPreview: Boolean(quarterlyReport?.quarter?.preview),
       sessions: sessions.map((s) => {
         const menuCount = Number(s.menu_count || 0);
         const cutoffPassed = Number(s.cutoff_at) <= nowMs();
@@ -401,7 +421,7 @@ export const coreActions = {
       if (walletPaidSoFar > 0) walletPaid = Math.max(walletPaid, Math.min(walletPaidSoFar, netTotal));
     }
     const result = await withConflictRetry(() => settleOrder(ctx.db, { classId: ctx.classId, userId: user.id, session, totalCents: computed.totalCents, walletPaidCents: walletPaid, pureMode, orderId: existing?.id || null, items: computed.items, note, treatCoveredCents }));
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminEditOrder', 'order', result.orderId, { seatNo: user.seat_no });
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminEditOrder', 'order', result.orderId, { seatNo: user.seat_no, created: !existing }); // created 區分補單（新建）vs 改單，供季回顧補單排名
     return { ok: true, orderId: result.orderId, walletBalance: money(result.walletBalanceCents), paymentStatus: result.paymentStatus, seatNo: user.seat_no || user.student_no, name: user.student_name };
   },
 

@@ -265,8 +265,11 @@ function renderSetup() {
 async function bootstrap() {
   state.boot = await api('getBootstrap');
   state.user = state.boot.user;
-  // 無快照時動態計算本人年度報告，讓公布欄登入後立即顯示（有快照則 bootstrap 已附上，不多一輪請求）
-  if (!state.boot.annualReport) {
+  // 回顧：2026-12-31 前年度（無快照時動態計算）；2027-01-01 起季回顧（bootstrap 已附，缺漏才補呼叫）
+  if (state.boot.reviewMode === 'quarterly' || state.boot.quarterlyPreview) {
+    if (!state.boot.quarterlyReport) state.boot.quarterlyReport = await api('getQuarterlyReport').catch(() => null);
+  }
+  if (state.boot.reviewMode !== 'quarterly' && state.boot.reviewMode !== 'none' && !state.boot.annualReport) {
     state.boot.annualReport = await api('getAnnualReport').catch(() => null);
   }
 }
@@ -381,8 +384,46 @@ function render({ scroll = 'preserve' } = {}) {
   if (scroll === 'top') window.scrollTo(0, 0);
   else restoreScrollState(savedScroll);
 }
-// 登入後公布欄：公告 + Wrapped 式年度回顧入口（只看自己的彙總，不含錢包/欠費）
+
+// 季回顧 Wrapped（2027-01-01 起，最近已結束季度）：含遲交/補單排名（使用者要求公開座號姓名）
+function quarterlySlides() {
+  const rep = state.boot.quarterlyReport; const st = rep?.stats || {}; const q = rep?.quarter || {};
+  const u = state.user || {}; const ranks = st.ranks || {}; const lb = rep?.leaderboard || {};
+  const title = (q.labelZh || q.label || '季回顧') + (q.preview ? '（預覽）' : '');
+  const rankLine = (r) => r ? `第 ${r.rank} 名 / 共 ${r.totalUsers} 人（前 ${r.topPercent}%）` : '—';
+  const lbHtml = (list, fmt) => (list || []).length ? `<ol class="wrapped-lb">${list.map((e) => `<li><span>${esc(e.rank)}. ${esc(e.seatNo)} ${esc(e.name)}${e.isMe ? '（你）' : ''}</span><b>${fmt(e)}</b></li>`).join('')}</ol>` : '<p>尚無排行榜資料</p>';
+  const late = lb.late || {}; const makeup = lb.makeup || {};
+  const lateSlide = { cls: 'w6', html: `<p class="w-kicker">飯錢遲交排名</p><h2>${late.mine?.lateCount ? `你遲交 ${esc(late.mine.lateCount)} 次` : '你準時繳清！'}</h2><p class="w-sub">你的綜合分 ${esc(late.mine?.score ?? '—')} · 第 ${esc(late.mine?.rank ?? '—')} 名 / 共 ${esc(late.mine?.totalUsers ?? '—')} 人<br>欠費 ${esc(st.late?.lateCount || 0)} 次 · 累計 ${esc(st.late?.lateDays || 0)} 天 · 欠費金額 ${money((st.late?.lateAmountCents || 0) / 100)}${st.late?.stillUnpaidCount ? `（仍有 ${esc(st.late.stillUnpaidCount)} 筆未付）` : ''}</p><h3>遲交綜合 Top 10</h3>${(late.top10 || []).length ? `<ol class="wrapped-lb">${late.top10.map((e) => `<li><span>${esc(e.rank)}. ${esc(e.seatNo)} ${esc(e.name)}${e.isMe ? '（你）' : ''}</span><b>${esc(e.score)} 分</b></li>`).join('')}</ol><p class="w-sub">${late.top10.map((e) => `${esc(e.seatNo)}：${esc(e.lateCount)} 次/${esc(e.lateDays)} 天/${money(e.lateAmount)}`).join(' · ')}</p>` : '<p>這一季全班都準時繳清，太強了。</p>'}<p class="w-sub">評分：${esc(late.formula || '')}</p>` };
+  const makeupSlide = { cls: 'w5', html: `<p class="w-kicker">補單排名</p><h2>${st.makeupCount ? `管理員幫你補了 ${esc(st.makeupCount)} 次單` : '你都自己訂，零補單'}</h2><p class="w-sub">你的補單名次：第 ${esc(makeup.mine?.rank ?? '—')} 名 / 共 ${esc(makeup.mine?.totalUsers ?? '—')} 人</p><h3>補單次數 Top 10</h3>${lbHtml(makeup.top10, (e) => esc(e.value) + ' 次')}<p class="w-sub">補單 = 管理員透過補單功能為學生新增的訂單。</p>` };
+  if (!st.orderCount) {
+    return [
+      { cls: 'w1', html: `<p class="w-kicker">${esc(title)} 訂餐回顧</p><h2>${esc(u.name || '')}，<br>這一季還沒訂餐</h2><p class="w-sub">座號 ${esc(u.seatNo || u.studentNo || '')} · 訂餐次數名次：${esc(rankLine(ranks.orderCount))}</p><div class="w-big">0</div><p>次訂餐。下一餐，就是你的第一頁。</p>` },
+      { cls: 'w6', html: `<p class="w-kicker">全班排行榜</p><h2>大家這一季吃了什麼？</h2><h3>訂餐次數 Top 5</h3>${lbHtml(lb.orderCountTop5, (e) => esc(e.value) + ' 次')}<h3>總消費 Top 5</h3>${lbHtml(lb.totalTop5, (e) => money(e.value))}<p class="w-sub">熱門店家：${(lb.popularStores || []).map((x) => `${esc(x.name)}（${esc(x.count)} 次）`).join('、') || '—'}<br>熱門品項：${(lb.popularItems || []).map((x) => `${esc(x.name)}（${esc(x.quantity)} 份）`).join('、') || '—'}</p>` },
+      lateSlide, makeupSlide,
+      { cls: 'w7', html: `<p class="w-kicker">總結</p><h2>${esc(title)}，<br>從下一餐開始</h2><p class="w-sub">目前 0 次 · 總消費 ${money(st.total || 0)} · 名次 ${esc(ranks.orderCount?.rank ?? '—')}</p><button class="btn cta wrapped-share" data-wrapped="share">分享／下載回顧卡</button>` },
+    ];
+  }
+  const maxMonth = Math.max(1, ...(st.monthly || []).map((m) => m.count || 0));
+  const bars = (st.monthly || []).map((m) => `<div class="w-bar-row"><span>${esc(m.month)}月</span><span class="w-bar"><i style="width:${Math.round(((m.count || 0) / maxMonth) * 100)}%"></i></span><b>${esc(m.count)}</b></div>`).join('');
+  const wdLabels = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
+  const maxWd = Math.max(1, ...(st.weekdayCounts || []));
+  const wdBars = (st.weekdayCounts || []).map((c, i) => `<div class="w-bar-row"><span>${wdLabels[i]}</span><span class="w-bar"><i style="width:${Math.round((c / maxWd) * 100)}%"></i></span><b>${esc(c)}</b></div>`).join('');
+  return [
+    { cls: 'w1', html: `<p class="w-kicker">${esc(title)} 訂餐回顧</p><h2>${esc(u.name || '')} 的<br>午餐季度</h2><p class="w-sub">座號 ${esc(u.seatNo || u.studentNo || '')} · ${esc(q.startDate || '')} ～ ${esc(q.dataEndDate || '')} 結算</p><div class="w-big">${esc(st.orderCount)}</div><p>次訂餐，陪你走過 ${esc(st.orderDays)} 天。</p>` },
+    { cls: 'w2', html: `<p class="w-kicker">你的餐費節奏</p><div class="w-big w-money">${money(st.total)}</div><p>這一季總消費</p><div class="w-grid"><div><b>${money(st.avg)}</b><span>平均每單</span></div><div><b>${esc(st.orderDays)} 天</b><span>訂餐天數</span></div><div><b>${esc(st.itemQuantity)}</b><span>餐點總份數</span></div><div><b>${esc(st.storeCount)} 家</b><span>去過的店</span></div></div><p class="w-sub">全班平均：每人 ${esc(st.classAverage?.orderCount ?? 0)} 次 · ${money(st.classAverage?.total || 0)}<br>吃過 ${esc(st.itemCount)} 種品項</p>` },
+    { cls: 'w3', html: `<p class="w-kicker">你的本命店家</p><h2>${esc(st.topStore?.name || '—')}</h2><div class="w-big">${esc(st.topStore?.count || 0)}</div><p>次造訪 · 共 ${money(st.topStore?.total || 0)}</p><div class="w-list">${(st.topStores || []).map((x) => `<p><span>${esc(x.name)}</span><b>${esc(x.count)} 次</b></p>`).join('')}</div>` },
+    { cls: 'w4', html: `<p class="w-kicker">你最常吃</p><h2>${esc(st.topItem?.name || '—')}</h2><div class="w-big">${esc(st.topItem?.quantity || 0)}</div><p>份 · 出現在 ${esc(st.topItem?.count || 0)} 次訂單</p><div class="w-list">${(st.topItems || []).map((x) => `<p><span>${esc(x.name)}</span><b>${esc(x.quantity)} 份</b></p>`).join('')}</div>` },
+    { cls: 'w5', html: `<p class="w-kicker">每月與星期節奏</p><h2>${st.busiestMonth ? esc(st.busiestMonth.month) + ' 月最熱鬧' : '你的月份'}</h2><div class="w-bars">${bars}</div><div class="w-bars">${wdBars}</div><p class="w-sub">最活躍：${st.busiestMonth ? `${esc(st.busiestMonth.month)} 月（${esc(st.busiestMonth.count)} 次）` : '—'} · 最常在${esc(st.topWeekday?.label || '—')}訂餐（${esc(st.topWeekday?.count || 0)} 次）<br>第一次 ${esc(st.firstDate || '—')} · 最後一次 ${esc(st.lastDate || '—')}</p>` },
+    { cls: 'w6', html: `<p class="w-kicker">你的排名</p><h2>訂餐次數<br>${esc(rankLine(ranks.orderCount))}</h2><p class="w-sub">總消費 ${esc(rankLine(ranks.total))} · 訂餐天數 ${esc(rankLine(ranks.orderDays))}</p><h3>全班訂餐次數 Top 5</h3>${lbHtml(lb.orderCountTop5, (e) => esc(e.value) + ' 次')}<h3>全班總消費 Top 5</h3>${lbHtml(lb.totalTop5, (e) => money(e.value))}<h3>訂餐天數 Top 5</h3>${lbHtml(lb.orderDaysTop5, (e) => esc(e.value) + ' 天')}<p class="w-sub">熱門店家：${(lb.popularStores || []).map((x) => `${esc(x.name)}（${esc(x.count)} 次）`).join('、') || '—'}<br>熱門品項：${(lb.popularItems || []).map((x) => `${esc(x.name)}（${esc(x.quantity)} 份）`).join('、') || '—'}</p>` },
+    lateSlide, makeupSlide,
+    { cls: 'w7', html: `<p class="w-kicker">${esc(title)} 總結卡</p><h2>${esc(u.name || '')} 的季回顧</h2><div class="w-summary"><p><span>訂餐次數</span><b>${esc(st.orderCount)} 次</b></p><p><span>總消費</span><b>${money(st.total)}</b></p><p><span>最常訂</span><b>${esc(st.topStore?.name || '—')}</b></p><p><span>最常吃</span><b>${esc(st.topItem?.name || '—')}</b></p><p><span>全班名次</span><b>第 ${esc(ranks.orderCount?.rank ?? '—')} 名</b></p><p><span>遲交</span><b>${esc(st.late?.lateCount || 0)} 次 · 綜合 ${esc(late.mine?.score ?? '—')} 分</b></p><p><span>補單</span><b>${esc(st.makeupCount || 0)} 次</b></p></div><button class="btn cta wrapped-share" data-wrapped="share">分享／下載回顧卡</button><p class="w-sub">回顧卡在本機產生，只含你的摘要與排名。</p>` },
+  ];
+}
+
+// 登入後公布欄：公告 + Wrapped 式回顧入口（年度至 2026-12-31，之後季回顧）
+let wrappedKind = 'annual';
 function wrappedSlides() {
+  if (wrappedKind === 'quarterly' && state.boot?.quarterlyReport) return quarterlySlides();
   const rep = state.boot?.annualReport; const st = rep?.stats || {}; const year = rep?.year || new Date().getFullYear();
   const u = state.user || {}; const ranks = st.ranks || {}; const lb = rep?.leaderboard || {};
   const rankLine = (r) => r ? `第 ${r.rank} 名 / 共 ${r.totalUsers} 人（前 ${r.topPercent}%）` : '—';
@@ -407,14 +448,35 @@ function wrappedSlides() {
   ];
 }
 let wrappedIdx = 0;
+let wrappedDir = 1;
+// 數字滾動（.w-big 純數字/金額）；reduced-motion 時直接顯示終值
+function animateWrappedNumbers(rootEl) {
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  rootEl.querySelectorAll('.w-big').forEach((el) => {
+    const raw = el.textContent.trim();
+    const isMoney = raw.startsWith('$');
+    const target = Number(raw.replace(/[$,]/g, ''));
+    if (!Number.isFinite(target) || target <= 0 || reduced) return;
+    const dur = 900; const t0 = performance.now();
+    const tick = (t) => {
+      const k = Math.min(1, (t - t0) / dur);
+      const eased = 1 - Math.pow(1 - k, 3);
+      const v = Math.round(target * eased);
+      el.textContent = isMoney ? money(v) : String(v);
+      if (k < 1 && el.isConnected) window.requestAnimationFrame(tick);
+      else el.textContent = raw;
+    };
+    window.requestAnimationFrame(tick);
+  });
+}
 function renderWrappedSlide() {
   const slides = wrappedSlides(); wrappedIdx = Math.max(0, Math.min(wrappedIdx, slides.length - 1));
   const rootEl = $('#wrapped-root'); if (!rootEl) return;
-  rootEl.innerHTML = `<div class="wrapped-backdrop" role="dialog" aria-modal="true" aria-label="年度訂餐回顧">
+  rootEl.innerHTML = `<div class="wrapped-backdrop" role="dialog" aria-modal="true" aria-label="訂餐回顧">
     <div class="wrapped-card ${slides[wrappedIdx].cls}">
       <div class="wrapped-progress" aria-hidden="true">${slides.map((_, i) => `<span class="${i <= wrappedIdx ? 'on' : ''}"></span>`).join('')}</div>
       <button class="wrapped-close" data-wrapped="close" aria-label="關閉回顧">×</button>
-      <div class="wrapped-body">${slides[wrappedIdx].html}</div>
+      <div class="wrapped-body ${wrappedDir >= 0 ? 'slide-next' : 'slide-prev'}">${slides[wrappedIdx].html}</div>
       <div class="wrapped-nav">
         <button class="btn secondary" data-wrapped="prev" ${wrappedIdx === 0 ? 'disabled' : ''}>上一頁</button>
         <span aria-live="polite">${wrappedIdx + 1} / ${slides.length}</span>
@@ -423,12 +485,13 @@ function renderWrappedSlide() {
       <button class="wrapped-tap left" data-wrapped="prev" aria-label="上一頁"></button>
       <button class="wrapped-tap right" data-wrapped="next" aria-label="下一頁"></button>
     </div></div>`;
+  animateWrappedNumbers(rootEl);
   const closeBtn = rootEl.querySelector('.wrapped-close'); if (closeBtn) closeBtn.focus({ preventScroll: true });
 }
-function openWrapped() { wrappedIdx = 0; if (!$('#wrapped-root')) { const d = document.createElement('div'); d.id = 'wrapped-root'; document.body.appendChild(d); } document.body.classList.add('wrapped-open'); renderWrappedSlide(); }
+function openWrapped(kind) { wrappedKind = kind === 'quarterly' ? 'quarterly' : 'annual'; wrappedDir = 1; wrappedIdx = 0; if (!$('#wrapped-root')) { const d = document.createElement('div'); d.id = 'wrapped-root'; document.body.appendChild(d); } document.body.classList.add('wrapped-open'); renderWrappedSlide(); }
 function closeWrapped() { const r = $('#wrapped-root'); if (r) r.innerHTML = ''; document.body.classList.remove('wrapped-open'); }
 async function shareWrappedCard() {
-  const rep = state.boot?.annualReport; const st = rep?.stats || {}; const year = rep?.year || new Date().getFullYear(); const u = state.user || {};
+  const rep = wrappedKind === 'quarterly' ? state.boot?.quarterlyReport : state.boot?.annualReport; const st = rep?.stats || {}; const year = rep?.quarter ? (rep.quarter.labelZh || rep.quarter.label) : (rep?.year || new Date().getFullYear()); const u = state.user || {};
   const canvas = document.createElement('canvas'); canvas.width = 1080; canvas.height = 1920;
   const c = canvas.getContext('2d'); const g = c.createLinearGradient(0, 0, 1080, 1920);
   g.addColorStop(0, '#123524'); g.addColorStop(.55, '#1d7a4f'); g.addColorStop(1, '#f59e0b'); c.fillStyle = g; c.fillRect(0, 0, 1080, 1920);
@@ -452,21 +515,26 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && document.body.classList.contains('modal-open')) { closeModal(); return; }
   if (!document.body.classList.contains('wrapped-open')) return;
   if (e.key === 'Escape') closeWrapped();
-  else if (e.key === 'ArrowRight') { wrappedIdx++; renderWrappedSlide(); }
-  else if (e.key === 'ArrowLeft') { wrappedIdx--; renderWrappedSlide(); }
+  else if (e.key === 'ArrowRight') { wrappedDir = 1; wrappedIdx++; renderWrappedSlide(); }
+  else if (e.key === 'ArrowLeft') { wrappedDir = -1; wrappedIdx--; renderWrappedSlide(); }
 });
 function renderBulletin() {
   const ann = state.boot?.announcement || '';
-  const rep = state.boot?.annualReport; const st = rep?.stats;
   let html = '';
   if (ann) html += `<div class="card bulletin compact-card"><h2>公布欄</h2><p>${esc(ann)}</p></div>`;
-  if (rep && st) {
-    html += `<section class="wrapped-entry compact-entry" aria-label="${esc(rep.year)} 訂餐回顧">
-      <div><p class="w-kicker">${esc(rep.year)} 訂餐回顧</p>
-      <h2>${st.orderCount ? `你今年訂了 ${esc(st.orderCount)} 次` : '你的年度回顧來了'}</h2>
-      <p>${st.orderCount ? `最常訂 ${esc(st.topStore?.name || '—')} · 總消費 ${money(st.total)} · 第 ${esc(st.ranks?.orderCount?.rank ?? '—')} 名` : '看看全班今年的熱門店家與排行榜。'}</p></div>
-      <button class="btn cta" data-wrapped="open">開始回顧</button></section>`;
-  }
+  const entry = (rep, kind, periodLabel, periodWord) => {
+    const st = rep?.stats; if (!rep || !st) return '';
+    return `<section class="wrapped-entry compact-entry" aria-label="${esc(periodLabel)} 訂餐回顧">
+      <div><p class="w-kicker">${esc(periodLabel)} 訂餐回顧</p>
+      <h2>${st.orderCount ? `你${periodWord}訂了 ${esc(st.orderCount)} 次` : `你的${kind === 'quarterly' ? '季' : '年度'}回顧來了`}</h2>
+      <p>${st.orderCount ? `最常訂 ${esc(st.topStore?.name || '—')} · 總消費 ${money(st.total)} · 第 ${esc(st.ranks?.orderCount?.rank ?? '—')} 名` : `看看全班${periodWord}的熱門店家與排行榜。`}</p></div>
+      <button class="btn cta" data-wrapped="open" data-wrapped-kind="${kind}">開始回顧</button></section>`;
+  };
+  const arep = state.boot?.annualReport;
+  if (arep) html += entry(arep, 'annual', `${arep.year} 年度`, '今年');
+  const qrep = state.boot?.quarterlyReport;
+  if (qrep) html += entry(qrep, 'quarterly',
+    (qrep.quarter?.labelZh || qrep.quarter?.label || '季回顧') + (qrep.quarter?.preview ? '（預覽）' : ''), '這一季');
   let hint = '';
   try {
     if (!isStandaloneApp() || pushSupportState() !== 'on') {
@@ -1805,10 +1873,10 @@ document.addEventListener('click', async (e) => {
   const wBtn = e.target.closest('[data-wrapped]');
   if (wBtn) {
     const w = wBtn.dataset.wrapped;
-    if (w === 'open') openWrapped();
+    if (w === 'open') openWrapped(wBtn.dataset.wrappedKind);
     else if (w === 'close') closeWrapped();
-    else if (w === 'next') { wrappedIdx++; renderWrappedSlide(); }
-    else if (w === 'prev') { wrappedIdx--; renderWrappedSlide(); }
+    else if (w === 'next') { wrappedDir = 1; wrappedIdx++; renderWrappedSlide(); }
+    else if (w === 'prev') { wrappedDir = -1; wrappedIdx--; renderWrappedSlide(); }
     else if (w === 'share') { try { await shareWrappedCard(); } catch (err) { toast('分享失敗：' + err.message); } }
     return;
   }
