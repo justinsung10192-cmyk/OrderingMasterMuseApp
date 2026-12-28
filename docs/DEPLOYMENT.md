@@ -449,3 +449,25 @@
   前端無變更、sw 維持 v22。測試季回顧 32/32、年度 14/14、validate 176/176；
   線上 health ok，臨時帳號 `getQuarterlyReport=null`、bootstrap 無季回顧，
   測完硬刪除殘留 0、users 回 40。
+
+## 通知門檻卡住修復（2026-12-28，sw v23）
+
+- 使用者回報部分裝置卡在開啟通知環節。硬門檻保留（釘選＋通知缺一不可、
+  無略過選項），只修卡住路徑，純前端（Worker 未改、不重部署）。
+- 修復：`serviceWorker.ready` 加 4 秒逾時（註冊失敗可重試註冊，不再無限
+  卡「正在檢查通知狀態」）；開啟通知明確 `Notification.requestPermission()`，
+  依錯誤類型給中文下一步（封鎖→各裝置設定路徑、AbortError→網路、
+  InvalidStateError→清舊訂閱自動重訂一次、iOS<16.4→更新系統），按鈕處理中
+  狀態防連點；權限已允許但訂閱遺失時自動重新訂閱（手動關閉者以
+  `meal.pushOptOut` 標記不自動重開）；前端有訂閱時主動同步後端
+  （`pushSubscribe` 以 endpoint upsert，冪等），避免後端無紀錄被
+  PUSH_REQUIRED 擋；gate 與通知說明加診斷行（裝置/桌面圖示/權限/訂閱/
+  通知服務/版本，不含個資）；教學文案改為點本頁按鈕、iOS 封鎖路徑補
+  「設定→訂餐通→通知」備選。
+- 正式現況（2026-12-28 查 D1 彙總）：users 43、完成首次設定 38、停用 3；
+  推播訂閱 36 台／34 人（Apple 20 台、Google FCM 16 台，2 人多裝置）；
+  完成設定且未停用但無訂閱 4 人（卡住族群）。
+- 測試：test-push-gate 新增逾時 reject、錯誤訊息、冪等靜態檢查 PASS；
+  test-global-static PASS；validate 177/177（新增 pushSubscribe 冪等案例）、
+  security 47/47、exception 379/379。
+- Pages：sw.js 快取 `ordering-master-v22` → `v23`。

@@ -143,7 +143,7 @@ const state = {
   wallet: null, votes: null, calendar: null, changelog: [],
   menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(), orderFilter: 'all', userSearch: '', scheduleOpenDates: new Set(), dailyOpenDates: new Set(),
   admin: { dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0, scheduleError: '', scheduleExtrasError: '' },
-  verify: null, scanner: null, qrTimer: null, pushSubscribed: null, gateChecking: false,
+  verify: null, scanner: null, qrTimer: null, pushSubscribed: null, gateChecking: false, pushBusy: false, pushError: '', pushSwState: 'unknown',
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
 async function api(action, data = {}, { timeoutMs = 30000 } = {}) {
@@ -857,12 +857,116 @@ const PUSH_STATE_TEXT = {
   on: '通知已開啟', off: '通知未開啟', denied: '瀏覽器已封鎖通知',
   unsupported: '此瀏覽器不支援推播', 'need-install': '需先加入主畫面，再從桌面圖示開啟通知',
 };
+const PUSH_SW_TIMEOUT_MS = 4000;
+function pushTimeout(promise, ms, message) {
+  return Promise.race([promise, new Promise((_, reject) => setTimeout(() => {
+    const e = new Error(message); e.name = 'PushTimeoutError'; reject(e);
+  }, ms))]);
+}
+function iosVersion() {
+  const m = (navigator.userAgent || '').match(/OS (\d+)_(\d+)/);
+  return m ? Number(m[1]) + Number(m[2]) / 10 : null;
+}
+function iosTooOldForPush() {
+  const tab = detectDeviceTab();
+  if (tab !== 'ios' && tab !== 'ios-other') return false;
+  const v = iosVersion();
+  return v !== null && v < 16.4;
+}
+function pushErrorMessage(err) {
+  const tab = detectDeviceTab();
+  const name = err?.name || '';
+  if (iosTooOldForPush()) return '此裝置 iOS/iPadOS 版本低於 16.4，不支援網頁推播。請先更新系統（設定→一般→軟體更新）到 16.4 以上，再從桌面圖示開啟訂餐通。';
+  if (name === 'PushTimeoutError') return '通知服務啟動逾時。請完全關閉訂餐通後，從桌面圖示重新開啟，再點「開啟通知」；仍不行請重新開機或檢查網路。';
+  if (name === 'NotAllowedError' || (typeof Notification !== 'undefined' && Notification.permission === 'denied')) {
+    if (tab === 'ios' || tab === 'ios-other') return '通知已被封鎖。請到 iOS「設定」→「通知」→「訂餐通」開啟「允許通知」（找不到時改看「設定」→「訂餐通」→「通知」），再回來點「重新檢查」。';
+    if (tab === 'android') return '通知已被封鎖。請到 Chrome 選單→「設定」→「網站設定」→訂餐通→「通知」改為允許，或 Android「設定」→「應用程式」→「訂餐通」→「通知」開啟，再回來點「重新檢查」。';
+    return '通知已被封鎖。請點網址列左邊的網站設定圖示→「通知」→改為「允許」，重新整理後再點「開啟通知」。';
+  }
+  if (name === 'AbortError') return '訂閱通知時被瀏覽器中斷，常見原因是網路不穩或推播服務暫時無法連線。請確認網路正常後再點一次「開啟通知」。';
+  if (name === 'InvalidStateError') return '舊的通知訂閱已失效。請再點一次「開啟通知」，系統會清掉舊訂閱重新訂閱；仍失敗請移除桌面圖示後重新加入主畫面。';
+  if (name === 'NotSupportedError') return '此瀏覽器不支援推播通知。iPhone 請用 Safari 加入主畫面後從桌面圖示開啟；Android／電腦請用 Chrome 或 Edge。';
+  return `開啟通知失敗（${name || '未知錯誤'}）：${err?.message || '請檢查網路後再試一次，仍失敗請截圖本頁給管理員。'}`;
+}
+async function ensureServiceWorker() {
+  if (!('serviceWorker' in navigator)) { state.pushSwState = 'unsupported'; const e = new Error('不支援 Service Worker'); e.name = 'NotSupportedError'; throw e; }
+  state.pushSwState = 'registering';
+  try {
+    // 每次都嘗試註冊（冪等）：先前註冊失敗時這裡能重試，不會永遠卡在 ready
+    await pushTimeout(navigator.serviceWorker.register('/sw.js'), PUSH_SW_TIMEOUT_MS, 'Service Worker 註冊逾時');
+    const reg = await pushTimeout(navigator.serviceWorker.ready, PUSH_SW_TIMEOUT_MS, 'Service Worker 啟動逾時');
+    state.pushSwState = reg.active ? 'active' : 'registered';
+    return reg;
+  } catch (err) { state.pushSwState = 'failed'; throw err; }
+}
+async function syncPushSubscription(sub) {
+  if (!sub || !state.user || state.user.mustChangePassword) return;
+  // 後端 pushSubscribe 以 endpoint 為鍵 upsert，冪等：重複同步不會重複建紀錄
+  await api('pushSubscribe', { endpoint: sub.endpoint, keys: sub.toJSON().keys }, { timeoutMs: 10000 });
+}
+async function subscribePushNow() {
+  if (!('PushManager' in window) || !('Notification' in window)) { const e = new Error('不支援推播'); e.name = 'NotSupportedError'; throw e; }
+  if (Notification.permission === 'denied') { const e = new Error('通知已被封鎖'); e.name = 'NotAllowedError'; throw e; }
+  if (Notification.permission !== 'granted') {
+    const perm = await pushTimeout(Notification.requestPermission(), 30000, '等待通知權限回應逾時');
+    if (perm !== 'granted') { const e = new Error('未允許通知'); e.name = 'NotAllowedError'; throw e; }
+  }
+  const reg = await ensureServiceWorker();
+  const cfg = state.config?.pushConfigured ? state.config : await api('getPublicConfig');
+  state.config = cfg;
+  if (!cfg.pushConfigured || !cfg.vapidPublicKey) throw new Error('伺服器尚未設定推播金鑰，請聯絡管理員。');
+  const key = urlBase64ToUint8Array(cfg.vapidPublicKey);
+  let sub;
+  try {
+    sub = await pushTimeout(reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }), 15000, '訂閱通知逾時');
+  } catch (err) {
+    // VAPID 金鑰輪替後舊訂閱會擋新訂閱（InvalidStateError）：清掉舊的再訂一次
+    if (err?.name !== 'InvalidStateError') throw err;
+    const old = await reg.pushManager.getSubscription().catch(() => null);
+    if (old) await old.unsubscribe().catch(() => {});
+    sub = await pushTimeout(reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }), 15000, '訂閱通知逾時');
+  }
+  await syncPushSubscription(sub);
+  localStorage.removeItem('meal.pushOptOut');
+  state.pushSubscribed = true; state.pushError = '';
+  return sub;
+}
 async function refreshPushState() {
   try {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) { state.pushSubscribed = false; return; }
-    const reg = await navigator.serviceWorker.ready;
-    state.pushSubscribed = Boolean(await reg.pushManager.getSubscription());
-  } catch (_) { state.pushSubscribed = false; }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      state.pushSwState = 'unsupported'; state.pushSubscribed = false; return;
+    }
+    const reg = await ensureServiceWorker();
+    const sub = await pushTimeout(reg.pushManager.getSubscription(), PUSH_SW_TIMEOUT_MS, '讀取通知訂閱逾時');
+    if (sub) {
+      // 前端有訂閱就同步後端（冪等），避免後端沒紀錄被 PUSH_REQUIRED 擋下
+      try { await syncPushSubscription(sub); state.pushSubscribed = true; state.pushError = ''; }
+      catch (err) { state.pushSubscribed = false; state.pushError = `通知訂閱同步失敗：${err.message || '請檢查網路後點「開啟通知」重試。'}`; }
+      return;
+    }
+    state.pushSubscribed = false;
+    // 權限已允許但訂閱遺失（換裝置/被清掉/過期）：自動重新訂閱，不必手動按
+    const canAuto = state.user && !state.user.mustChangePassword
+      && Notification.permission === 'granted'
+      && pushSupportState() !== 'need-install'
+      && !localStorage.getItem('meal.pushOptOut');
+    if (canAuto) {
+      try { await subscribePushNow(); }
+      catch (err) { state.pushSubscribed = false; state.pushError = pushErrorMessage(err); }
+    }
+  } catch (err) {
+    // SW 未註冊/未啟動不再無限等待：視為未訂閱，gate 會顯示開啟按鈕與原因
+    state.pushSubscribed = false;
+    if (state.user && !state.user.mustChangePassword) state.pushError = pushErrorMessage(err);
+  }
+}
+function pushDiagLine() {
+  const tabLabel = { ios: 'iPhone/iPad Safari', 'ios-other': 'iOS 其他瀏覽器', android: 'Android', desktop: '電腦' }[detectDeviceTab()];
+  const perm = ('Notification' in window) ? { granted: '已允許', denied: '已封鎖', default: '未詢問' }[Notification.permission] : '不支援';
+  const sub = state.pushSubscribed === null ? '檢查中' : state.pushSubscribed ? '已訂閱' : '未訂閱';
+  const sw = { active: '已啟用', registered: '已註冊', registering: '註冊中', failed: '啟動失敗', unsupported: '不支援', unknown: '未檢查' }[state.pushSwState] || state.pushSwState;
+  const ver = iosVersion();
+  return `診斷：${tabLabel}${ver ? `（iOS ${ver}）` : ''} · 桌面圖示開啟：${isStandaloneApp() ? '是' : '否'} · 通知權限：${perm} · 訂閱：${sub} · 通知服務：${sw} · 版本 v23`;
 }
 const GUIDE_STEPS = {
   install: {
@@ -872,10 +976,10 @@ const GUIDE_STEPS = {
     desktop: ['用 Chrome 或 Edge 開啟訂餐通。', '點網址列右邊的「安裝」圖示；或開選單找「安裝訂餐通／將此網站安裝為應用程式」。', '點「安裝」，桌面或程式清單會出現「訂餐通」。', '之後點該圖示開啟，就像一般 App。'],
   },
   notify: {
-    ios: ['需要 iOS/iPadOS 16.4 以上。', '先照「釘選到桌面說明」把訂餐通加入主畫面。', '從桌面「訂餐通」圖示開啟並登入（不要用 Safari 分頁）。', '到下方「設定」→「開啟通知」，跳出詢問時點「允許」。', '若曾拒絕：到 iOS「設定」→「通知」→「訂餐通」，開啟通知、橫幅與聲音；找不到訂餐通時，先確認是從主畫面圖示開啟且系統版本符合。'],
-    'ios-other': ['iOS 其他瀏覽器不能開啟訂餐通通知。', '先用 Safari 把訂餐通加入主畫面（見釘選說明）。', '從桌面圖示開啟、登入，到「設定」→「開啟通知」→「允許」。', '需要 iOS/iPadOS 16.4 以上。'],
-    android: ['登入後到「設定」→「開啟通知」，跳出詢問時點「允許」。', '若已封鎖：Chrome 選單 →「設定」→「網站設定」→ 找到訂餐通 →「通知」改為允許。', '或到 Android「設定」→「應用程式」→ Chrome／訂餐通 →「通知」開啟。', '回訂餐通設定頁再點一次「開啟通知」。'],
-    desktop: ['登入後到「設定」→「開啟通知」，跳出詢問時點「允許」。', '若已封鎖：點網址列左邊的網站設定圖示 →「通知」→ 改為「允許」。', '重新整理頁面後，再到設定頁點「開啟通知」。'],
+    ios: ['需要 iOS/iPadOS 16.4 以上。', '先照「釘選到桌面說明」把訂餐通加入主畫面。', '從桌面「訂餐通」圖示開啟並登入（不要用 Safari 分頁）。', '在本頁點「開啟通知」按鈕，跳出詢問時點「允許」。', '若曾拒絕：到 iOS「設定」→「通知」→「訂餐通」開啟「允許通知」；找不到時改看「設定」→「訂餐通」→「通知」。改完回訂餐通點「重新檢查」。'],
+    'ios-other': ['iOS 其他瀏覽器不能開啟訂餐通通知。', '先用 Safari 把訂餐通加入主畫面（見釘選說明）。', '從桌面圖示開啟、登入，點「開啟通知」→「允許」。', '需要 iOS/iPadOS 16.4 以上。'],
+    android: ['登入後點「開啟通知」按鈕，跳出詢問時點「允許」。', '若已封鎖：Chrome 選單 →「設定」→「網站設定」→ 找到訂餐通 →「通知」改為允許。', '或到 Android「設定」→「應用程式」→ Chrome／訂餐通 →「通知」開啟。', '回訂餐通再點一次「開啟通知」或「重新檢查」。'],
+    desktop: ['登入後點「開啟通知」按鈕，跳出詢問時點「允許」。', '若已封鎖：點網址列左邊的網站設定圖示 →「通知」→ 改為「允許」。', '重新整理頁面後，再點「開啟通知」。'],
   },
 };
 let guideKind = 'install', guideTab = null, guideAuto = false;
@@ -896,7 +1000,8 @@ function openGuide(kind, tab, auto = false) {
     <div class="guide-tabs" role="tablist">${tabs.map(([id, label]) => `<button role="tab" aria-selected="${guideTab === id}" class="${guideTab === id ? 'on' : ''}" data-action="guide-tab" data-tab="${id}">${label}</button>`).join('')}</div>
     <ol class="guide-steps">${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
     ${kind === 'install' && typeof deferredInstallPrompt !== 'undefined' && deferredInstallPrompt ? '<button class="btn cta block" data-action="install-app">立即安裝</button>' : ''}
-    ${kind === 'notify' && pushState === 'off' ? '<button class="btn cta block" data-action="push-toggle">開啟通知</button>' : ''}
+    ${kind === 'notify' ? `<p class="small muted">${esc(pushDiagLine())}</p>${state.pushError ? `<p class="status-pill warn">${esc(state.pushError)}</p>` : ''}` : ''}
+    ${kind === 'notify' && pushState === 'off' ? `<button class="btn cta block" data-action="push-toggle" ${state.pushBusy ? 'disabled' : ''}>${state.pushBusy ? '處理中…' : '開啟通知'}</button>` : ''}
     ${kind === 'notify' && pushState === 'on' ? '<button class="btn secondary block" data-action="push-toggle">關閉通知</button>' : ''}
     ${kind === 'notify' && pushState === 'need-install' ? '<button class="btn cta block" data-action="guide-install">先看釘選到桌面說明</button>' : ''}
     <button class="btn secondary block" data-close-btn style="margin-top:10px">關閉</button>`);
@@ -937,11 +1042,12 @@ function renderGate() {
        <p class="muted">安裝完成後，請關閉此分頁，改從桌面「訂餐通」圖示重新開啟並登入。</p>`;
   let notifyInner = '';
   if (st.notifyOk) notifyInner = '<p class="status-pill ok">通知已開啟</p>';
-  else if (st.checking) notifyInner = '<p class="muted">正在檢查通知狀態…</p>';
+  else if (iosTooOldForPush()) notifyInner = `<p class="status-pill warn">${esc(pushErrorMessage(new Error('iOS 版本過舊')))}</p><ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`;
+  else if (st.checking) notifyInner = '<p class="muted">正在檢查通知狀態…（最多約 4 秒，逾時會自動顯示開啟按鈕）</p><button class="btn cta block" disabled>處理中…</button>';
   else if (st.push === 'need-install') notifyInner = '<p class="status-pill warn">iPhone/iPad 必須先釘選到桌面，再從桌面圖示開啟，才能開啟通知。</p>';
-  else if (st.push === 'denied') notifyInner = `<p class="status-pill warn">通知已被封鎖，請先依下列步驟解除封鎖，再按「重新檢查」。</p><ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`;
+  else if (st.push === 'denied') notifyInner = `<p class="status-pill warn">${esc(state.pushError || '通知已被封鎖，請先依下列步驟解除封鎖，再按「重新檢查」。')}</p><ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`;
   else if (st.push === 'unsupported') notifyInner = `<p class="status-pill warn">此瀏覽器不支援推播通知，請改用支援的瀏覽器（iPhone 請用 Safari 釘選後從桌面圖示開啟；Android/電腦請用 Chrome 或 Edge）。</p><ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>`;
-  else notifyInner = `<ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol><button class="btn cta block" data-action="push-toggle">開啟通知</button>`;
+  else notifyInner = `${state.pushError ? `<p class="status-pill warn">${esc(state.pushError)}</p>` : ''}<ol class="guide-steps">${notifySteps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol><button class="btn cta block" data-action="push-toggle" ${state.pushBusy ? 'disabled' : ''}>${state.pushBusy ? '處理中…' : '開啟通知'}</button>`;
   $('#app').innerHTML = `<div class="main gate-main">
     <div class="login-hero"><h1>訂餐通</h1><p>${esc(state.config?.className || '')} · 使用前請先完成兩項設定</p></div>
     <div class="card gate-card">
@@ -950,7 +1056,8 @@ function renderGate() {
       <p class="muted">目前帳號：${esc(state.user?.name || '')}（${esc(state.user?.seatNo || state.user?.studentNo || '')}）</p>
       ${item(st.standalone, '1. 釘選到桌面', '把訂餐通加入主畫面／桌面，並從桌面圖示開啟。', installInner)}
       ${item(st.notifyOk, '2. 開啟通知', '允許訂餐通推播通知。', notifyInner)}
-      <button class="btn block" data-action="gate-recheck">重新檢查</button>
+      <p class="small muted">${esc(pushDiagLine())}<br>卡住時請截圖本頁給管理員（不含個資）。</p>
+      <button class="btn block" data-action="gate-recheck" ${state.gateChecking ? 'disabled' : ''}>${state.gateChecking ? '檢查中…' : '重新檢查'}</button>
       <button class="btn danger block" data-action="logout" style="margin-top:10px">登出（換帳號）</button>
     </div></div>`;
   window.scrollTo(0, 0);
@@ -972,7 +1079,7 @@ function renderSettings() {
     <button class="btn block cta" data-action="guide-install">釘選到桌面說明</button>
     <button class="btn secondary block cta" data-action="guide-notify" style="margin-top:10px">開啟通知說明</button>
     ${pushSupportState() === 'on' ? '<button class="btn secondary block" data-action="push-toggle" style="margin-top:10px">關閉通知</button>'
-      : pushSupportState() === 'off' ? '<button class="btn block" data-action="push-toggle" style="margin-top:10px">開啟通知</button>'
+      : pushSupportState() === 'off' ? `<button class="btn block" data-action="push-toggle" style="margin-top:10px" ${state.pushBusy ? 'disabled' : ''}>${state.pushBusy ? '處理中…' : '開啟通知'}</button>`
       : '<button class="btn secondary block" data-action="guide-notify" style="margin-top:10px">查看開啟方法</button>'}
     <button class="btn danger block" data-action="logout" style="margin-top:8px">登出</button>
     ${(['Officer', 'TempAdmin'].includes(state.user?.role) || isAdmin) ? `<h3>臨時管理員</h3>${tempAdminStatusHtml(state.boot?.tempAdmin, { authorized: state.user?.role === 'TempAdmin' })}<p class="muted">最後管理員活動：${esc(fmtTaipeiTime(state.boot?.tempAdmin?.lastAdminActivityAt))}</p>` : ''}
@@ -1970,15 +2077,35 @@ document.addEventListener('click', async (e) => {
     }
     else if (a === 'logout') { await api('logout').catch(() => {}); setToken(''); state.user = null; state.boot = null; closeModal(); renderLogin(); }
     else if (a === 'push-toggle') {
-      if (pushSupportState() === 'denied' || pushSupportState() === 'unsupported' || pushSupportState() === 'need-install') { openGuide('notify'); return; }
-      const reg = await navigator.serviceWorker.ready;
-      const existing = await reg.pushManager.getSubscription();
-      if (existing) { if (!confirm('關閉通知後將無法使用訂餐通，必須重新開啟通知才能繼續。確定要關閉嗎？')) return; await api('pushUnsubscribe', { endpoint: existing.endpoint }); await existing.unsubscribe(); state.pushSubscribed = false; toast('推播已關閉。'); closeModal(); render({ scroll: 'top' }); }
-      else {
-        const cfg = await api('getPublicConfig');
-        if (!cfg.pushConfigured) { toast('伺服器尚未設定推播金鑰，請聯絡管理員。'); return; }
-        const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(cfg.vapidPublicKey) });
-        await api('pushSubscribe', { endpoint: sub.endpoint, keys: sub.toJSON().keys }); state.pushSubscribed = true; toast('推播已開啟。'); closeModal(); await recheckGate();
+      if (state.pushBusy) return;
+      if (pushSupportState() === 'denied' || pushSupportState() === 'unsupported' || pushSupportState() === 'need-install') {
+        state.pushError = pushErrorMessage(new Error(pushSupportState()));
+        if (gateBlocked()) render(); else openGuide('notify');
+        return;
+      }
+      state.pushBusy = true; state.pushError = '';
+      if (act) { act.disabled = true; act.textContent = '處理中…'; }
+      try {
+        const reg = await ensureServiceWorker();
+        const existing = await pushTimeout(reg.pushManager.getSubscription(), PUSH_SW_TIMEOUT_MS, '讀取通知訂閱逾時');
+        if (existing && state.pushSubscribed) {
+          if (!confirm('關閉通知後將無法使用訂餐通，必須重新開啟通知才能繼續。確定要關閉嗎？')) return;
+          await api('pushUnsubscribe', { endpoint: existing.endpoint }).catch(() => {});
+          await existing.unsubscribe();
+          localStorage.setItem('meal.pushOptOut', '1');
+          state.pushSubscribed = false; toast('推播已關閉。'); closeModal(); render({ scroll: 'top' });
+        } else {
+          await subscribePushNow();
+          toast('推播已開啟。'); closeModal(); await recheckGate();
+        }
+      } catch (err) {
+        state.pushSubscribed = false;
+        state.pushError = pushErrorMessage(err);
+        toast(state.pushError);
+        if (gateBlocked()) render(); else openGuide('notify');
+      } finally {
+        state.pushBusy = false;
+        if (!gateBlocked() && state.user) render();
       }
     }
     else if (a === 'export-backup') { const b = await api('adminExportBackup', { page: 0, pageSize: 500 }); const blob = new Blob([JSON.stringify(b, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = 'ordering-backup.json'; link.click(); URL.revokeObjectURL(url); toast('備份已下載（共 ' + Object.values(b.tables || {}).reduce((n, rows) => n + (rows?.length || 0), 0) + ' 筆資料）。'); }

@@ -124,6 +124,7 @@ async function main() {
   for (const [tk, nm] of [[adminToken, 'admin'], [stu01, 'stu01'], [stu02, 'stu02']]) {
     await must('pushSubscribe', { endpoint: `https://push.example.test/${nm}-${TS}`, keys: { p256dh: 'test-p256dh', auth: 'test-auth' } }, tk, `測試帳號訂閱推播（${nm}）`);
   }
+  await must('pushSubscribe', { endpoint: `https://push.example.test/stu01-${TS}`, keys: { p256dh: 'test-p256dh-2', auth: 'test-auth-2' } }, stu01, 'pushSubscribe 同 endpoint 重複同步冪等（不報錯）');
   console.log('-- 全班錢包總餘額 --');
   const usersZero = await must('adminListUsers', {}, adminToken, '清零後管理員列出帳號（含總餘額）');
   check('清零後全班總餘額為 0', usersZero?.totalWalletBalanceCents === 0 && usersZero?.totalWalletBalance === 0 && usersZero?.nonzeroWalletCount === 0, JSON.stringify({ t: usersZero?.totalWalletBalance, c: usersZero?.totalWalletBalanceCents }));

@@ -64,7 +64,7 @@ assert(/--nav-h:\s*68px/.test(css) && /\.nav button\{[^}]*min-height:var\(--nav-
     'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'parseInt', 'parseFloat', 'isNaN',
     'encodeURIComponent', 'decodeURIComponent', 'fetch', 'atob', 'createImageBitmap', 'File',
     // 以下為字串/註解片段與解構參數的誤報（fmt/rgba/of/W 在文字中，onConfirm 為函式參數）
-    'fmt', 'rgba', 'of', 'W', 'onConfirm']);
+    'fmt', 'rgba', 'of', 'W', 'onConfirm', 'reject', 'OS']); // reject=Promise 參數、OS=UA 版本 regex 片段
   const undefinedCalls = new Set();
   for (const m of app.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
     if (!defined.has(m[1]) && !builtins.has(m[1])) undefinedCalls.add(m[1]);
