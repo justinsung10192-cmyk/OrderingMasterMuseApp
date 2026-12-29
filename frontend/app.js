@@ -1544,47 +1544,45 @@ function renderAdmin() {
   } else if (t === 'fund' && state.admin.fund) {
     const f = state.admin.fund;
     const neg = (cents, val) => Number(cents) < 0 ? `<b class="neg">${money(val)}</b>` : `<b>${money(val)}</b>`;
-    const catLabel = { store: '付店家', refund: '退款', other: '其他' };
-    const typeLabel = { expense: '支出', adjustment: '期初調整', count: '實點' };
+    const catLabel = { store: '付店家', refund: '退款', other: '其他', class_debt: '還欠班費' };
+    const typeLabel = { expense: '支出', adjustment: '調整', count: '實點', baseline: '錢盒起點', payable: '欠班費應付' };
     body = `<div class="card"><h2>班費總帳</h2>
-      <p class="muted">公庫現在的錢 ＝ 期初調整 ＋ 已收到的現金（現金結清＋現金儲值）－ 已支出的錢 － 全班錢包儲值餘額（同學預付、公庫欠同學的，要扣掉）。未獲得的不算——欠費不加、未來支出不預扣。</p>
-      <p>期初調整：${neg(f.openingCents, f.opening)}</p>
-      <p>累計現金結清：<b>${money(f.cashSettled)}</b></p>
-      <p>累計儲值：<b>${money(f.topUp)}</b></p>
-      <p>累計支出：<b>-${money(f.expense)}</b></p>
-      <p>盒子帳面現金：${neg(f.bookCents, f.book)}</p>
-      <p>錢包儲值餘額（扣除）：<b>-${money(f.walletLiability)}</b> <span class="muted">（${esc(f.walletPeople)} 人有餘額，同學預付）</span></p>
-      <p style="font-size:1.3em">現在的錢：${neg(f.fundNowCents, f.fundNow)}</p>
-      <p style="font-size:1.3em">全部結算後公庫淨額：${neg(f.netCents, f.net)}</p>
-      <p class="muted">全部結算後 ＝ 現在的錢 ＋ 應收欠費 ${money(f.receivable)}（未付清訂單 ${money(f.receivableOrders)} ${esc(f.receivableOrderPeople)} 人 ${esc(f.receivableOrderCount)} 筆＋自訂欠費 ${money(f.receivableCustom)} ${esc(f.receivableCustomPeople)} 人 ${esc(f.receivableCustomCount)} 筆）－ 應付店家 ${money(f.payableStore)}（今日已訂 ${money(f.payableToday)}＋未來已訂 ${money(f.payableFuture)}－今日起已付店家 ${money(f.storePaidUpcoming)}）。錢包餘額已在「現在的錢」扣除，不重複扣。應付假設：過去場次店家款視為已付（系統不知道是否已付店家，以支出登記為準）。</p>
-      ${f.countedCents === null ? '<p class="muted">盒子實點金額：尚未登記（清算盒子後在下方填入）。實點對的是盒子現金（期初＋已收－已支出，未扣錢包餘額）。</p>'
-        : `<p>盒子實點金額：<b>${money(f.counted)}</b>（對盒子帳面現金 ${money(f.book)}，未扣錢包餘額） <span class="muted">（${esc(fmtTaipeiTime(f.countedAt))} 登記）</span></p>
-           ${Number(f.diffCents) < 0 ? `<p class="neg" style="font-size:1.15em"><b>不足 ${money(-f.diff)}</b>（實點比帳面少）</p>`
-             : Number(f.diffCents) > 0 ? `<p style="font-size:1.15em"><b>多出 ${money(f.diff)}</b>（實點比帳面多）</p>`
+      <p class="muted">錢盒＝起點金額＋之後繳款（現金結清、現金儲值自動加入）－記帳支出（從錢盒拿錢要登記）。總結算餘額＝錢盒＋應收欠費－應付店家（每天場次支出）－儲值金（錢包餘額）－欠班費，自動計算。</p>
+      <p style="font-size:1.3em">錢盒：${neg(f.boxCents, f.box)}</p>
+      <p class="small muted">起點 ${money(f.baselineBox)}${f.baselineAt ? `（${esc(fmtTaipeiTime(f.baselineAt))} 設定）` : '（尚未設定起點）'}＋起點後繳款 ${money(f.inflowSince)}－起點後支出 ${money(f.expenseSince)}${Number(f.adjustmentSinceCents) ? `＋調整 ${money(f.adjustmentSince)}` : ''}</p>
+      <p style="font-size:1.3em">總結算餘額：${neg(f.netCents, f.net)}</p>
+      <p>＋應收欠費：<b>${money(f.receivable)}</b> <span class="muted">（未付清訂單 ${money(f.receivableOrders)} ${esc(f.receivableOrderPeople)} 人 ${esc(f.receivableOrderCount)} 筆＋自訂欠費 ${money(f.receivableCustom)} ${esc(f.receivableCustomPeople)} 人 ${esc(f.receivableCustomCount)} 筆）</span></p>
+      <p>－應付店家：<b>${money(f.payableStore)}</b> <span class="muted">（今日已訂 ${money(f.payableToday)}＋未來已訂 ${money(f.payableFuture)}－今日起已付店家 ${money(f.storePaidUpcoming)}；過去場次視為已付）</span></p>
+      <p>－儲值金（錢包餘額）：<b>${money(f.walletLiability)}</b> <span class="muted">（${esc(f.walletPeople)} 人有餘額，同學預付）</span></p>
+      <p>－欠班費：<b>${money(f.classDebt)}</b> <span class="muted">（系統外應付，償還時在下方登記支出選「還欠班費」）</span></p>
+      ${f.countedCents === null ? '<p class="muted">盒子實點金額：尚未登記（清算盒子後在下方填入，與錢盒對帳）。</p>'
+        : `<p>盒子實點金額：<b>${money(f.counted)}</b> <span class="muted">（${esc(fmtTaipeiTime(f.countedAt))} 登記）</span></p>
+           ${Number(f.diffCents) < 0 ? `<p class="neg" style="font-size:1.15em"><b>不足 ${money(-f.diff)}</b>（實點比錢盒少）</p>`
+             : Number(f.diffCents) > 0 ? `<p style="font-size:1.15em"><b>多出 ${money(f.diff)}</b>（實點比錢盒多）</p>`
              : '<p style="font-size:1.15em"><b>帳實相符</b></p>'}`}
     </div>
-    <div class="card"><h3>組成明細</h3>
-      <p class="muted">「現在的錢」未計入欠費與未來支出；「全部結算後公庫淨額」才把應收與應付算進去。</p>
-      <p class="small">欠費總額 ${money(f.receivable)}（未付清訂單 ${money(f.receivableOrders)}，${esc(f.receivableOrderPeople)} 人 ${esc(f.receivableOrderCount)} 筆；自訂欠費 ${money(f.receivableCustom)}，${esc(f.receivableCustomPeople)} 人 ${esc(f.receivableCustomCount)} 筆）</p>
-      <p class="small">接下來應付店家約 ${money(f.payableStore)}（今日場次已訂 ${money(f.payableToday)} ${esc(f.payableTodayCount)} 筆；未來場次已訂 ${money(f.payableFuture)}，${esc(f.payableFutureSessions)} 個場次 ${esc(f.payableFutureCount)} 筆；今日起已登記付店家 ${money(f.storePaidUpcoming)}）</p>
-      <p class="small muted">應付假設：過去場次店家款視為已付（系統不知道是否已付店家，以支出登記為準）。</p>
-    </div>
-    <div class="card"><h3>登記支出</h3>
+    <div class="card"><h3>登記支出（從錢盒拿錢）</h3>
       <div class="row"><input id="fund-exp-date" type="date" class="field" value="${esc(taipeiToday())}" style="flex:1;margin:0">
-      <select id="fund-exp-cat" class="field" style="flex:1;margin:0" aria-label="支出類別"><option value="store">付店家</option><option value="refund">退款</option><option value="other">其他</option></select></div>
+      <select id="fund-exp-cat" class="field" style="flex:1;margin:0" aria-label="支出類別"><option value="store">付店家</option><option value="refund">退款</option><option value="class_debt">還欠班費</option><option value="other">其他</option></select></div>
       <div class="row"><input id="fund-exp-amount" type="number" inputmode="decimal" min="0" step="1" class="field" placeholder="金額（元）" style="flex:1;margin:0">
       <input id="fund-exp-note" class="field" placeholder="備註（例：付蝦米飯 12/29）" style="flex:2;margin:0"></div>
       <button class="btn block" data-action="fund-add-expense">登記支出</button>
-    </div>
-    <div class="card"><h3>期初調整</h3>
-      <p class="muted">用來對齊盒子實況，可填負數（不足先以負數表示）。目前期初調整 ${neg(f.openingCents, f.opening)}，填入新的總額後按儲存。</p>
-      <div class="row"><input id="fund-opening" type="number" inputmode="decimal" step="1" class="field" value="${esc(f.opening)}" style="flex:1;margin:0" aria-label="期初調整金額">
-      <button class="btn" data-action="fund-set-opening">儲存期初調整</button></div>
+      <p class="muted">取消已繳現金的訂單，錢盒會自動扣回，不要再登記退款支出。退回錢包的退款不扣錢盒、會增加儲值金。</p>
     </div>
     <div class="card"><h3>盒子實點</h3>
-      <p class="muted">清算盒子後填入實際金額，系統會算出與帳面的差額。</p>
+      <p class="muted">清算盒子後填入實際金額，系統會算出與錢盒的差額。</p>
       <div class="row"><input id="fund-count" type="number" inputmode="decimal" min="0" step="1" class="field" placeholder="實點金額（元）" value="${f.countedCents === null ? '' : esc(f.counted)}" style="flex:1;margin:0">
       <button class="btn" data-action="fund-set-count">登記實點</button></div>
+    </div>
+    <div class="card"><h3>欠班費</h3>
+      <p class="muted">系統外欠班費應付，目前 ${neg(f.classDebtCents, f.classDebt)}。填入新的應付總額後按儲存；償還請用上方登記支出選「還欠班費」。</p>
+      <div class="row"><input id="fund-class-debt" type="number" inputmode="decimal" min="0" step="1" class="field" value="${esc(f.classDebt)}" style="flex:1;margin:0" aria-label="欠班費金額">
+      <button class="btn" data-action="fund-set-class-debt">儲存欠班費</button></div>
+    </div>
+    <div class="card"><h3>錢盒起點重設</h3>
+      <p class="muted">重新清算後可用實點金額重設起點，之後繳款與支出從新起點計算（舊紀錄保留、不再計入）。</p>
+      <div class="row"><input id="fund-baseline" type="number" inputmode="decimal" min="0" step="1" class="field" placeholder="起點金額（元）" style="flex:1;margin:0" aria-label="錢盒起點金額">
+      <button class="btn" data-action="fund-set-baseline">重設起點</button></div>
     </div>
     <div class="card"><h3>歷史紀錄</h3>
       ${(f.entries || []).map((e) => `<div class="debtor-row"><div><b>${esc(typeLabel[e.type] || e.type)}${e.type === 'expense' ? '・' + esc(catLabel[e.category] || '其他') : ''}</b>
@@ -2221,10 +2219,16 @@ document.addEventListener('click', async (e) => {
       toast('支出已登記。'); await loadAdminTab('fund'); render();
     }
     else if (a === 'fund-del-expense') { if (!confirm('確定刪除這筆支出嗎？')) return; await api('adminDeleteFundExpense', { id: act.dataset.id }); toast('支出已刪除。'); await loadAdminTab('fund'); render(); }
-    else if (a === 'fund-set-opening') {
-      const amount = Number($('#fund-opening').value);
-      if (!Number.isFinite(amount)) { toast('請填期初調整金額（可負數）。'); return; }
-      await api('adminSetFundOpening', { amount }); toast('期初調整已儲存。'); await loadAdminTab('fund'); render();
+    else if (a === 'fund-set-baseline') {
+      const amount = Number($('#fund-baseline').value);
+      if (!(amount >= 0) || $('#fund-baseline').value === '') { toast('請填錢盒起點金額。'); return; }
+      if (!confirm(`確定把錢盒起點重設為 ${amount} 元嗎？之後的繳款與支出會從新起點計算。`)) return;
+      await api('adminSetFundOpening', { amount, note: '錢盒起點重設' }); toast('錢盒起點已重設。'); await loadAdminTab('fund'); render();
+    }
+    else if (a === 'fund-set-class-debt') {
+      const amount = Number($('#fund-class-debt').value);
+      if (!(amount >= 0) || $('#fund-class-debt').value === '') { toast('請填欠班費金額。'); return; }
+      await api('adminSetFundClassDebt', { amount }); toast('欠班費已儲存。'); await loadAdminTab('fund'); render();
     }
     else if (a === 'fund-set-count') {
       const amount = Number($('#fund-count').value);

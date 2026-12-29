@@ -1268,42 +1268,45 @@ export const adminActions = {
     return r;
   },
 
-  // ---- 班費總帳（2026-12-29，僅 Admin；臨時管理員禁止，見 roles.js TEMP_ADMIN_FORBIDDEN）----
-  // 聚合口徑（避免重複計算，詳見 docs/API.md）：
-  // - 累計現金結清（直接現金）= 未刪除訂單現金成分 SUM(MAX(prior_paid-wallet_paid,0))
-  //   減「儲值抵欠款」交易額。settleCash/繳清/週結算不寫 Cash 交易、只改 prior_paid，
-  //   故以訂單現況聚合；部分繳費亦含在 prior_paid。錢包抵扣、請客折抵不是現金，不計。
-  //   已刪除訂單視為現金已退回，不計。
-  // - 累計儲值 = transactions kind='TopUp' 總額（儲值當下收的全部現金；
-  //   其中抵欠款部分已從現金結清扣除，不重複）。
-  // - 手動調帳（Manual）不視為現金流入；若實際有收現金，用期初調整對齊。
-  // - 帳面應有 = 期初調整 + 現金結清 + 儲值 - 支出；差額 = 實點 - 帳面（負數＝不足）。
+  // ---- 班費總帳（2026-12-29 使用者定版口徑，僅 Admin；臨時管理員禁止，見 roles.js）----
+  // 錢盒（實際現金）= baseline 起點金額（2026-12-29 實點 $1,046）
+  //   + baseline 後現金流入增量（繳款自動加入：現金結清/部分繳費/週結算/繳清的現金成分
+  //     + 現金儲值 + 自訂欠費結清收款；錢包抵扣、請客折抵非現金不計，儲值抵欠款不重複）
+  //   - baseline 後記帳支出（從錢盒拿錢要記帳：付店家/退款/其他/還欠班費）
+  //   + baseline 後手動調整（adjustment，僅供對帳修正）。
+  // 流入增量以聚合快照差額計算：baseline entry 的 meta_json 存起點當下
+  // 「訂單現金成分 - 儲值抵欠款 + 儲值總額」聚合值，之後以目前聚合減快照。
+  // 刪單/取消已繳現金訂單會使聚合下降＝現金退回自動扣錢盒（不要再登記退款支出，否則重複扣）；
+  // 退錢包（wallet_paid 部分）不影響錢盒、只增加儲值金負債，總結算自動反映。
+  // 總結算餘額（自動計算）= 錢盒 + 總收入（應收欠費：未付清訂單 + 自訂欠費）
+  //   - 每天場次支出（應付店家：今日+未來已訂 - 今日起付店家登記；過去場次視為已付）
+  //   - 儲值金（全班錢包餘額） - 欠班費（系統外應付，payable 登記，償還以支出登記）。
+  // 舊期初調整（baseline 前的 adjustment）已作廢：保留資料與 audit，不計入、不顯示。
   async adminGetFund(_data, ctx) {
-    const [agg, entries, users] = await Promise.all([
+    const today = taipeiDateString();
+    const [agg, baseline, users] = await Promise.all([
       qOne(ctx.db, `SELECT
         (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0) AS order_cash_cents,
         (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'Cash' AND note = '儲值抵欠款') AS topup_applied_cents,
-        (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'TopUp') AS topup_cents,
-        (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND is_deleted = 0) AS expense_cents,
-        (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'adjustment' AND is_deleted = 0) AS opening_cents`,
-        [ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId]),
-      qAll(ctx.db, `SELECT * FROM fund_entries WHERE class_id = ? AND is_deleted = 0 ORDER BY created_at DESC LIMIT 200`, [ctx.classId]),
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'TopUp') AS topup_cents`,
+        [ctx.classId, ctx.classId, ctx.classId]),
+      qOne(ctx.db, `SELECT rowid AS _rowid, * FROM fund_entries WHERE class_id = ? AND type = 'baseline' AND is_deleted = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`, [ctx.classId]),
       qAll(ctx.db, 'SELECT id, seat_no, student_name FROM users WHERE class_id = ?', [ctx.classId]),
     ]);
     const userById = new Map(users.map((u) => [u.id, u]));
-    const cashSettledCents = Number(agg?.order_cash_cents || 0) - Number(agg?.topup_applied_cents || 0);
-    const topUpCents = Number(agg?.topup_cents || 0);
-    const expenseCents = Number(agg?.expense_cents || 0);
-    const openingCents = Number(agg?.opening_cents || 0);
-    const bookCents = openingCents + cashSettledCents + topUpCents - expenseCents;
-    // 參考資訊組成（2026-12-29 更正規格：未獲得的不算，以下不計入主數字）：
-    // 應收 = 未付清訂單待繳 + 未結自訂欠費；負債 = 全班錢包餘額（同學預付）；
-    // 應付店家 = 今日＋未來場次已成立訂單總額，減今日起登記的付店家支出。
-    // 假設：過去場次店家款視為已付（系統無店家付款紀錄，以支出登記為準；
-    // 過去未登記的店家付款由期初調整對齊盒子實況，不在此重複扣）。
-    // 未來場次訂單金額是應付店家的子集（已知支出），只分列不重複扣。
-    const today = taipeiDateString();
+    const inflowAggCents = Number(agg?.order_cash_cents || 0) - Number(agg?.topup_applied_cents || 0) + Number(agg?.topup_cents || 0);
+    let baselineMeta = {};
+    try { baselineMeta = JSON.parse(baseline?.meta_json || '{}'); } catch { baselineMeta = {}; }
+    const baselineBoxCents = baseline ? Number(baseline.amount_cents) : 0;
+    const baselineInflowCents = baseline ? Number(baselineMeta.inflowCents || 0) : inflowAggCents;
+    const baselineRowid = baseline ? Number(baseline._rowid) : 0;
+    const baselineAt = baseline ? Number(baseline.created_at) : null;
     const net = await qOne(ctx.db, `SELECT
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND is_deleted = 0 AND rowid > ?) AS expense_since_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'adjustment' AND is_deleted = 0 AND rowid > ?) AS adjustment_since_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM custom_debts WHERE class_id = ? AND is_settled = 1 AND updated_at >= ?) AS custom_settled_since_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'payable' AND category = 'class_debt' AND is_deleted = 0) AS class_debt_total_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'class_debt' AND is_deleted = 0) AS class_debt_paid_cents,
       (SELECT COALESCE(SUM(MAX(total_cents - prior_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')) AS receivable_order_cents,
       (SELECT COUNT(*) FROM orders WHERE class_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid') AND total_cents > prior_paid_cents) AS receivable_order_count,
       (SELECT COUNT(DISTINCT user_id) FROM orders WHERE class_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid') AND total_cents > prior_paid_cents) AS receivable_order_people,
@@ -1317,13 +1320,19 @@ export const adminActions = {
       (SELECT COALESCE(SUM(o.total_cents), 0) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date > ?) AS payable_future_cents,
       (SELECT COUNT(*) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date > ?) AS payable_future_count,
       (SELECT COUNT(DISTINCT o.session_id) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date > ?) AS payable_future_sessions,
-      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'store' AND is_deleted = 0 AND entry_date >= ?) AS store_paid_upcoming_cents,
-      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'store' AND is_deleted = 0) AS expense_store_cents,
-      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'refund' AND is_deleted = 0) AS expense_refund_cents,
-      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'other' AND is_deleted = 0) AS expense_other_cents`,
-      [ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'store' AND is_deleted = 0 AND entry_date >= ?) AS store_paid_upcoming_cents`,
+      [ctx.classId, baselineRowid, ctx.classId, baselineRowid, ctx.classId, baselineAt || 0,
+       ctx.classId, ctx.classId,
+       ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId,
        ctx.classId, today, ctx.classId, today, ctx.classId, today, ctx.classId, today, ctx.classId, today,
-       ctx.classId, today, ctx.classId, ctx.classId, ctx.classId]);
+       ctx.classId, today]);
+    const entries = await qAll(ctx.db,
+      `SELECT * FROM fund_entries WHERE class_id = ? AND is_deleted = 0 AND rowid >= ? ORDER BY created_at DESC, rowid DESC LIMIT 200`,
+      [ctx.classId, baselineRowid]);
+    const inflowSinceCents = (inflowAggCents - baselineInflowCents) + Number(net?.custom_settled_since_cents || 0);
+    const expenseSinceCents = Number(net?.expense_since_cents || 0);
+    const adjustmentSinceCents = Number(net?.adjustment_since_cents || 0);
+    const boxCents = baselineBoxCents + inflowSinceCents - expenseSinceCents + adjustmentSinceCents;
     const receivableOrderCents = Number(net?.receivable_order_cents || 0);
     const receivableCustomCents = Number(net?.receivable_custom_cents || 0);
     const receivableCents = receivableOrderCents + receivableCustomCents;
@@ -1332,19 +1341,19 @@ export const adminActions = {
     const payableFutureCents = Number(net?.payable_future_cents || 0);
     const storePaidUpcomingCents = Number(net?.store_paid_upcoming_cents || 0);
     const payableStoreCents = Math.max(0, payableTodayCents + payableFutureCents - storePaidUpcomingCents);
-    const netCents = bookCents + receivableCents - walletLiabilityCents - payableStoreCents;
-    // 主數字（2026-12-29 最終口徑）：公庫現在的錢 = 盒子帳面 - 全班錢包儲值餘額
-    // （儲值現金已進盒子，但屬同學預付、公庫欠同學，須扣除；欠費/未來支出不計）。
-    const fundNowCents = bookCents - walletLiabilityCents;
+    const classDebtCents = Math.max(0, Number(net?.class_debt_total_cents || 0) - Number(net?.class_debt_paid_cents || 0));
+    // 總結算餘額 = 錢盒 + 應收欠費 - 應付店家 - 儲值金 - 欠班費
+    const netCents = boxCents + receivableCents - payableStoreCents - walletLiabilityCents - classDebtCents;
     const lastCount = entries.find((e) => e.type === 'count') || null;
     const countedCents = lastCount ? Number(lastCount.amount_cents) : null;
-    const diffCents = countedCents === null ? null : countedCents - bookCents;
+    const diffCents = countedCents === null ? null : countedCents - boxCents;
     return {
-      opening: money(openingCents), openingCents,
-      cashSettled: money(cashSettledCents), cashSettledCents,
-      topUp: money(topUpCents), topUpCents,
-      expense: money(expenseCents), expenseCents,
-      book: money(bookCents), bookCents,
+      baselineSet: Boolean(baseline), baselineAt,
+      baselineBox: money(baselineBoxCents), baselineBoxCents,
+      inflowSince: money(inflowSinceCents), inflowSinceCents,
+      expenseSince: money(expenseSinceCents), expenseSinceCents,
+      adjustmentSince: money(adjustmentSinceCents), adjustmentSinceCents,
+      box: money(boxCents), boxCents,
       counted: countedCents === null ? null : money(countedCents), countedCents,
       countedAt: lastCount ? Number(lastCount.created_at) : null,
       diff: diffCents === null ? null : money(diffCents), diffCents,
@@ -1364,11 +1373,8 @@ export const adminActions = {
       payableFutureCount: Number(net?.payable_future_count || 0),
       payableFutureSessions: Number(net?.payable_future_sessions || 0),
       storePaidUpcoming: money(storePaidUpcomingCents), storePaidUpcomingCents,
-      expenseStore: money(Number(net?.expense_store_cents || 0)),
-      expenseRefund: money(Number(net?.expense_refund_cents || 0)),
-      expenseOther: money(Number(net?.expense_other_cents || 0)),
+      classDebt: money(classDebtCents), classDebtCents,
       net: money(netCents), netCents,
-      fundNow: money(fundNowCents), fundNowCents,
       entries: entries.map((e) => ({
         id: e.id, type: e.type, category: e.category || '',
         amount: money(e.amount_cents), amountCents: Number(e.amount_cents),
@@ -1381,10 +1387,19 @@ export const adminActions = {
   },
   async adminAddFundExpense(data, ctx) {
     const amountCents = reqMoney(data.amount, { name: '支出金額' });
-    const category = ['store', 'refund', 'other'].includes(data.category) ? data.category : 'other';
+    const category = ['store', 'refund', 'other', 'class_debt'].includes(data.category) ? data.category : 'other';
     const entryDate = data.entryDate ? String(data.entryDate) : taipeiDateString();
     if (!isValidDateStr(entryDate)) throw appError('INVALID_INPUT', '支出日期不正確。');
     const note = reqStr(data.note || '', 200);
+    if (category === 'class_debt') {
+      // 還欠班費不可超過應付餘額（應付登記總額 - 已償還）。
+      const r = await qOne(ctx.db, `SELECT
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'payable' AND category = 'class_debt' AND is_deleted = 0) AS total_cents,
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'class_debt' AND is_deleted = 0) AS paid_cents`,
+        [ctx.classId, ctx.classId]);
+      const balance = Number(r?.total_cents || 0) - Number(r?.paid_cents || 0);
+      if (amountCents > balance) throw appError('INVALID_INPUT', `還款金額超過欠班費餘額（目前欠 ${money(Math.max(0, balance))} 元）。`);
+    }
     const id = uuid(); const now = nowMs();
     await qRun(ctx.db, `INSERT INTO fund_entries (id, class_id, type, category, amount_cents, entry_date, note, created_by, is_deleted, created_at, updated_at)
       VALUES (?, ?, 'expense', ?, ?, ?, ?, ?, 0, ?, ?)`, [id, ctx.classId, category, amountCents, entryDate, note, ctx.user.id, now, now]);
@@ -1401,19 +1416,42 @@ export const adminActions = {
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminDeleteFundExpense', 'fund_entry', id, { amountCents: Number(entry.amount_cents), category: entry.category, note: entry.note });
     return { ok: true };
   },
+  // 設定錢盒起點（baseline）：以目前現金流入聚合為快照，之後錢盒只算起點後的增減。
+  // 重新設定即重新起算（舊支出/調整不再計入，資料保留）。舊名 adminSetFundOpening 沿用。
   async adminSetFundOpening(data, ctx) {
-    // 期初調整可正可負（不足先以負數表示）；以「目標值－目前加總」寫一筆調整紀錄保留歷史。
-    const targetCents = reqMoney(data.amount, { allowNegative: true, allowZero: true, min: -100000000, max: 100000000, name: '期初調整' });
-    const note = reqStr(data.note || '', 200) || '期初調整';
-    const cur = await qOne(ctx.db, `SELECT COALESCE(SUM(amount_cents), 0) AS s FROM fund_entries WHERE class_id = ? AND type = 'adjustment' AND is_deleted = 0`, [ctx.classId]);
-    const delta = targetCents - Number(cur?.s || 0);
+    const boxCents = reqMoney(data.amount, { allowZero: true, name: '錢盒起點金額' });
+    const note = reqStr(data.note || '', 200) || '錢盒起點';
+    const agg = await qOne(ctx.db, `SELECT
+      (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0) AS order_cash_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'Cash' AND note = '儲值抵欠款') AS topup_applied_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'TopUp') AS topup_cents`,
+      [ctx.classId, ctx.classId, ctx.classId]);
+    const inflowCents = Number(agg?.order_cash_cents || 0) - Number(agg?.topup_applied_cents || 0) + Number(agg?.topup_cents || 0);
+    const id = uuid(); const now = nowMs();
+    await qRun(ctx.db, `INSERT INTO fund_entries (id, class_id, type, category, amount_cents, entry_date, note, meta_json, created_by, is_deleted, created_at, updated_at)
+      VALUES (?, ?, 'baseline', '', ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [id, ctx.classId, boxCents, taipeiDateString(), note, JSON.stringify({ inflowCents }), ctx.user.id, now, now]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetFundBaseline', 'fund', ctx.classId, { boxCents, inflowCents, note });
+    return { ok: true, box: money(boxCents), boxCents };
+  },
+  // 設定欠班費應付總額（系統外應付）：以差額寫一筆 payable 紀錄保留歷史；
+  // 償還走 adminAddFundExpense category='class_debt'（扣錢盒＋減應付）。
+  async adminSetFundClassDebt(data, ctx) {
+    const targetCents = reqMoney(data.amount, { allowZero: true, name: '欠班費金額' });
+    const note = reqStr(data.note || '', 200) || '欠班費';
+    const cur = await qOne(ctx.db, `SELECT
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'payable' AND category = 'class_debt' AND is_deleted = 0) AS total_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'class_debt' AND is_deleted = 0) AS paid_cents`,
+      [ctx.classId, ctx.classId]);
+    const balanceCents = Number(cur?.total_cents || 0) - Number(cur?.paid_cents || 0);
+    const delta = targetCents - balanceCents;
     if (delta !== 0) {
       const id = uuid(); const now = nowMs();
       await qRun(ctx.db, `INSERT INTO fund_entries (id, class_id, type, category, amount_cents, entry_date, note, created_by, is_deleted, created_at, updated_at)
-        VALUES (?, ?, 'adjustment', '', ?, ?, ?, ?, 0, ?, ?)`, [id, ctx.classId, delta, taipeiDateString(), note, ctx.user.id, now, now]);
+        VALUES (?, ?, 'payable', 'class_debt', ?, ?, ?, ?, 0, ?, ?)`, [id, ctx.classId, delta, taipeiDateString(), note, ctx.user.id, now, now]);
     }
-    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetFundOpening', 'fund', ctx.classId, { openingCents: targetCents, deltaCents: delta, note });
-    return { ok: true, opening: money(targetCents), openingCents: targetCents };
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetFundClassDebt', 'fund', ctx.classId, { classDebtCents: targetCents, deltaCents: delta, note });
+    return { ok: true, classDebt: money(targetCents), classDebtCents: targetCents };
   },
   async adminSetFundCount(data, ctx) {
     const amountCents = reqMoney(data.amount, { allowZero: true, name: '實點金額' });

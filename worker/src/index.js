@@ -30,7 +30,7 @@ const ADMIN = new Set([
   'adminRestoreBackup', 'adminBroadcast', 'adminGetPushStatus', 'calendarLogs', 'aiGetSettings',
   'aiSaveSettings', 'lunchCrawlVendors', 'lunchCrawlMenu', 'adminGetTreatSessions', 'adminListLeave', 'adminResolveLeave',
   'adminDeleteRecommendation', 'adminAddChangelog', 'adminDeleteChangelog', 'adminSetTempAdminAuthorized',
-  'adminGetFund', 'adminAddFundExpense', 'adminDeleteFundExpense', 'adminSetFundOpening', 'adminSetFundCount',
+  'adminGetFund', 'adminAddFundExpense', 'adminDeleteFundExpense', 'adminSetFundOpening', 'adminSetFundCount', 'adminSetFundClassDebt',
 ]);
 
 // 硬性門檻（後端強制）：未開啟通知（帳號無任何有效推播訂閱）者不得執行主要寫入操作。
