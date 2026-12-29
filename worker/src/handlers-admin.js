@@ -1344,7 +1344,8 @@ export const adminActions = {
     const classDebtCents = Math.max(0, Number(net?.class_debt_total_cents || 0) - Number(net?.class_debt_paid_cents || 0));
     // 總結算餘額 = 錢盒 + 應收欠費 - 應付店家 - 儲值金 - 欠班費
     const netCents = boxCents + receivableCents - payableStoreCents - walletLiabilityCents - classDebtCents;
-    const lastCount = entries.find((e) => e.type === 'count') || null;
+    // 實點獨立查最新一筆（baseline 前的實點就是起點本身，仍要顯示對帳）。
+    const lastCount = await qOne(ctx.db, `SELECT * FROM fund_entries WHERE class_id = ? AND type = 'count' AND is_deleted = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1`, [ctx.classId]);
     const countedCents = lastCount ? Number(lastCount.amount_cents) : null;
     const diffCents = countedCents === null ? null : countedCents - boxCents;
     return {

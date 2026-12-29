@@ -513,3 +513,25 @@
   global-static/push-gate PASS；validate 176/177（行事曆跨月日期相依，
   與本次無關）。Worker 部署保留 plain_text vars/D1/VAPID/Cron；
   Pages sw v24。GitHub commits a045ba7、8f86972、e972cb6、ac47c95。
+
+## 班費總帳改版（2026-12-29，sw v25）
+
+- 使用者定版口徑：錢盒 baseline 起點 $1,046（2026-12-29 實點，舊期初調整
+  -$30,492 作廢保留不計）；之後繳款（現金結清/儲值/自訂欠費結清）自動加入
+  錢盒，從錢盒拿錢登記支出扣錢盒；總結算餘額自動計算＝錢盒＋應收欠費
+  －應付店家（今日＋未來已訂－今日起付店家登記）－儲值金（錢包餘額）
+  －欠班費 $700（系統外應付，償還以支出 category=class_debt 登記）。
+  退款如實：刪單現金自動扣錢盒、退錢包增儲值金。公式與口徑見 docs/API.md。
+- Migration 0009 重建 fund_entries（新增 baseline/payable 型別、class_debt
+  類別、meta_json 存 baseline 流入快照），已套正式 D1，舊 adjustment/count
+  資料保留。正式初始化：baseline $1,046（inflow 快照 $30,498）＋欠班費
+  $700，操作者座號 05，audit adminSetFundBaseline/adminSetFundClassDebt。
+- 正式驗證（臨時管理員 99 號，測完硬刪除 users 回 43、殘留 0）：錢盒
+  $1,046、應收 $6,145、應付店家 $6,365（今日 $3,550＋未來 $2,815）、
+  儲值金 $291（2 人）、欠班費 $700、**總結算餘額 -$165**，與使用者手寫
+  結算（補上 12/24 39 號未繳 $120 後）完全吻合。
+- 測試：test-fund 38/38、幹部 63/63、security 47/47、exception 379/379、
+  global-static/push-gate PASS；validate 176/177（行事曆跨月日期相依，
+  與本次無關）。Worker 部署保留 plain_text vars/D1/VAPID（inherit）/Cron
+  `0 * * * *`，health/CORS/pushConfigured 正常；Pages sw v25 線上確認。
+  GitHub commit 794bf35b（後續實點顯示小修與本紀錄另推）。
