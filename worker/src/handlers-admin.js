@@ -1333,6 +1333,9 @@ export const adminActions = {
     const storePaidUpcomingCents = Number(net?.store_paid_upcoming_cents || 0);
     const payableStoreCents = Math.max(0, payableTodayCents + payableFutureCents - storePaidUpcomingCents);
     const netCents = bookCents + receivableCents - walletLiabilityCents - payableStoreCents;
+    // 主數字（2026-12-29 最終口徑）：公庫現在的錢 = 盒子帳面 - 全班錢包儲值餘額
+    // （儲值現金已進盒子，但屬同學預付、公庫欠同學，須扣除；欠費/未來支出不計）。
+    const fundNowCents = bookCents - walletLiabilityCents;
     const lastCount = entries.find((e) => e.type === 'count') || null;
     const countedCents = lastCount ? Number(lastCount.amount_cents) : null;
     const diffCents = countedCents === null ? null : countedCents - bookCents;
@@ -1365,6 +1368,7 @@ export const adminActions = {
       expenseRefund: money(Number(net?.expense_refund_cents || 0)),
       expenseOther: money(Number(net?.expense_other_cents || 0)),
       net: money(netCents), netCents,
+      fundNow: money(fundNowCents), fundNowCents,
       entries: entries.map((e) => ({
         id: e.id, type: e.type, category: e.category || '',
         amount: money(e.amount_cents), amountCents: Number(e.amount_cents),

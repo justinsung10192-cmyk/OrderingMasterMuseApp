@@ -102,6 +102,8 @@ const fNet1 = res(await gas('adminGetFund', {}, admin));
 check('自訂欠費進應收 +$12.34', fNet1.receivableCustomCents - fNet0.receivableCustomCents === 1234);
 check('錢包負債 +$50', fNet1.walletLiabilityCents - fNet0.walletLiabilityCents === 5000);
 check('淨額增量 = +12.34-50', fNet1.netCents - fNet0.netCents === 1234 - 5000);
+check('主數字=帳面-錢包儲值餘額', fNet1.fundNowCents === fNet1.bookCents - fNet1.walletLiabilityCents);
+check('錢包+$50 主數字-$50（欠費不影響主數字）', fNet1.fundNowCents - fNet0.fundNowCents === -5000);
 sql(`DELETE FROM custom_debts WHERE id='fund-test-debt'; UPDATE users SET wallet_balance_cents=wallet_balance_cents-5000 WHERE id='${uid}';`);
 
 // 清理
