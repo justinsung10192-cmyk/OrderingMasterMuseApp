@@ -1296,6 +1296,43 @@ export const adminActions = {
     const expenseCents = Number(agg?.expense_cents || 0);
     const openingCents = Number(agg?.opening_cents || 0);
     const bookCents = openingCents + cashSettledCents + topUpCents - expenseCents;
+    // 參考資訊組成（2026-12-29 更正規格：未獲得的不算，以下不計入主數字）：
+    // 應收 = 未付清訂單待繳 + 未結自訂欠費；負債 = 全班錢包餘額（同學預付）；
+    // 應付店家 = 今日＋未來場次已成立訂單總額，減今日起登記的付店家支出。
+    // 假設：過去場次店家款視為已付（系統無店家付款紀錄，以支出登記為準；
+    // 過去未登記的店家付款由期初調整對齊盒子實況，不在此重複扣）。
+    // 未來場次訂單金額是應付店家的子集（已知支出），只分列不重複扣。
+    const today = taipeiDateString();
+    const net = await qOne(ctx.db, `SELECT
+      (SELECT COALESCE(SUM(MAX(total_cents - prior_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid')) AS receivable_order_cents,
+      (SELECT COUNT(*) FROM orders WHERE class_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid') AND total_cents > prior_paid_cents) AS receivable_order_count,
+      (SELECT COUNT(DISTINCT user_id) FROM orders WHERE class_id = ? AND is_deleted = 0 AND payment_status IN ('UnpaidCash','PartiallyPaid') AND total_cents > prior_paid_cents) AS receivable_order_people,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM custom_debts WHERE class_id = ? AND is_settled = 0) AS receivable_custom_cents,
+      (SELECT COUNT(*) FROM custom_debts WHERE class_id = ? AND is_settled = 0) AS receivable_custom_count,
+      (SELECT COUNT(DISTINCT debtor_id) FROM custom_debts WHERE class_id = ? AND is_settled = 0) AS receivable_custom_people,
+      (SELECT COALESCE(SUM(wallet_balance_cents), 0) FROM users WHERE class_id = ?) AS wallet_liability_cents,
+      (SELECT COUNT(*) FROM users WHERE class_id = ? AND wallet_balance_cents <> 0) AS wallet_people,
+      (SELECT COALESCE(SUM(o.total_cents), 0) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date = ?) AS payable_today_cents,
+      (SELECT COUNT(*) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date = ?) AS payable_today_count,
+      (SELECT COALESCE(SUM(o.total_cents), 0) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date > ?) AS payable_future_cents,
+      (SELECT COUNT(*) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date > ?) AS payable_future_count,
+      (SELECT COUNT(DISTINCT o.session_id) FROM orders o JOIN sessions s ON s.id = o.session_id WHERE o.class_id = ? AND o.is_deleted = 0 AND s.order_date > ?) AS payable_future_sessions,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'store' AND is_deleted = 0 AND entry_date >= ?) AS store_paid_upcoming_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'store' AND is_deleted = 0) AS expense_store_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'refund' AND is_deleted = 0) AS expense_refund_cents,
+      (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND category = 'other' AND is_deleted = 0) AS expense_other_cents`,
+      [ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId,
+       ctx.classId, today, ctx.classId, today, ctx.classId, today, ctx.classId, today, ctx.classId, today,
+       ctx.classId, today, ctx.classId, ctx.classId, ctx.classId]);
+    const receivableOrderCents = Number(net?.receivable_order_cents || 0);
+    const receivableCustomCents = Number(net?.receivable_custom_cents || 0);
+    const receivableCents = receivableOrderCents + receivableCustomCents;
+    const walletLiabilityCents = Number(net?.wallet_liability_cents || 0);
+    const payableTodayCents = Number(net?.payable_today_cents || 0);
+    const payableFutureCents = Number(net?.payable_future_cents || 0);
+    const storePaidUpcomingCents = Number(net?.store_paid_upcoming_cents || 0);
+    const payableStoreCents = Math.max(0, payableTodayCents + payableFutureCents - storePaidUpcomingCents);
+    const netCents = bookCents + receivableCents - walletLiabilityCents - payableStoreCents;
     const lastCount = entries.find((e) => e.type === 'count') || null;
     const countedCents = lastCount ? Number(lastCount.amount_cents) : null;
     const diffCents = countedCents === null ? null : countedCents - bookCents;
@@ -1308,6 +1345,26 @@ export const adminActions = {
       counted: countedCents === null ? null : money(countedCents), countedCents,
       countedAt: lastCount ? Number(lastCount.created_at) : null,
       diff: diffCents === null ? null : money(diffCents), diffCents,
+      receivable: money(receivableCents), receivableCents,
+      receivableOrders: money(receivableOrderCents), receivableOrderCents,
+      receivableOrderCount: Number(net?.receivable_order_count || 0),
+      receivableOrderPeople: Number(net?.receivable_order_people || 0),
+      receivableCustom: money(receivableCustomCents), receivableCustomCents,
+      receivableCustomCount: Number(net?.receivable_custom_count || 0),
+      receivableCustomPeople: Number(net?.receivable_custom_people || 0),
+      walletLiability: money(walletLiabilityCents), walletLiabilityCents,
+      walletPeople: Number(net?.wallet_people || 0),
+      payableStore: money(payableStoreCents), payableStoreCents,
+      payableToday: money(payableTodayCents), payableTodayCents,
+      payableTodayCount: Number(net?.payable_today_count || 0),
+      payableFuture: money(payableFutureCents), payableFutureCents,
+      payableFutureCount: Number(net?.payable_future_count || 0),
+      payableFutureSessions: Number(net?.payable_future_sessions || 0),
+      storePaidUpcoming: money(storePaidUpcomingCents), storePaidUpcomingCents,
+      expenseStore: money(Number(net?.expense_store_cents || 0)),
+      expenseRefund: money(Number(net?.expense_refund_cents || 0)),
+      expenseOther: money(Number(net?.expense_other_cents || 0)),
+      net: money(netCents), netCents,
       entries: entries.map((e) => ({
         id: e.id, type: e.type, category: e.category || '',
         amount: money(e.amount_cents), amountCents: Number(e.amount_cents),

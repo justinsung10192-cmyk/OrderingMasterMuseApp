@@ -1547,17 +1547,24 @@ function renderAdmin() {
     const catLabel = { store: '付店家', refund: '退款', other: '其他' };
     const typeLabel = { expense: '支出', adjustment: '期初調整', count: '實點' };
     body = `<div class="card"><h2>班費總帳</h2>
-      <p class="muted">帳面應有 ＝ 期初調整 ＋ 累計現金結清 ＋ 累計儲值 － 累計支出。錢包抵扣與請客折抵不是現金，不計入；儲值抵欠款不重複計算。</p>
+      <p class="muted">只算現在實際有多少錢：期初調整 ＋ 已收到的現金（現金結清＋現金儲值）－ 已支出的錢。未獲得的不算——欠費不加、未來支出不預扣、錢包餘額不扣（儲值現金已收進盒子）。</p>
       <p>期初調整：${neg(f.openingCents, f.opening)}</p>
       <p>累計現金結清：<b>${money(f.cashSettled)}</b></p>
       <p>累計儲值：<b>${money(f.topUp)}</b></p>
       <p>累計支出：<b>-${money(f.expense)}</b></p>
-      <p style="font-size:1.15em">帳面應有金額：${neg(f.bookCents, f.book)}</p>
+      <p style="font-size:1.3em">現在應有的現金：${neg(f.bookCents, f.book)}</p>
       ${f.countedCents === null ? '<p class="muted">盒子實點金額：尚未登記（清算盒子後在下方填入）。</p>'
         : `<p>盒子實點金額：<b>${money(f.counted)}</b> <span class="muted">（${esc(fmtTaipeiTime(f.countedAt))} 登記）</span></p>
            ${Number(f.diffCents) < 0 ? `<p class="neg" style="font-size:1.15em"><b>不足 ${money(-f.diff)}</b>（實點比帳面少）</p>`
              : Number(f.diffCents) > 0 ? `<p style="font-size:1.15em"><b>多出 ${money(f.diff)}</b>（實點比帳面多）</p>`
              : '<p style="font-size:1.15em"><b>帳實相符</b></p>'}`}
+    </div>
+    <div class="card"><h3>參考資訊（未計入上方金額）</h3>
+      <p class="muted">以下僅供參考，不影響「現在應有的現金」：欠費還沒收到不加、接下來要付的不預扣、錢包餘額是同學預付但現金已在盒子裡不扣。</p>
+      <p class="small">欠費總額 ${money(f.receivable)}（未付清訂單 ${money(f.receivableOrders)}，${esc(f.receivableOrderPeople)} 人 ${esc(f.receivableOrderCount)} 筆；自訂欠費 ${money(f.receivableCustom)}，${esc(f.receivableCustomPeople)} 人 ${esc(f.receivableCustomCount)} 筆）</p>
+      <p class="small">全班錢包儲值餘額 ${money(f.walletLiability)}（${esc(f.walletPeople)} 人有餘額）</p>
+      <p class="small">接下來應付店家約 ${money(f.payableStore)}（今日場次已訂 ${money(f.payableToday)} ${esc(f.payableTodayCount)} 筆；未來場次已訂 ${money(f.payableFuture)}，${esc(f.payableFutureSessions)} 個場次 ${esc(f.payableFutureCount)} 筆；今日起已登記付店家 ${money(f.storePaidUpcoming)}）</p>
+      <p class="small muted">應付假設：過去場次店家款視為已付（系統不知道是否已付店家，以支出登記為準）。</p>
     </div>
     <div class="card"><h3>登記支出</h3>
       <div class="row"><input id="fund-exp-date" type="date" class="field" value="${esc(taipeiToday())}" style="flex:1;margin:0">

@@ -92,6 +92,18 @@ const f3 = res(await gas('adminGetFund', {}, admin));
 check('刪除後支出歸零（本測試）', f3.expenseCents === base.expenseCents);
 check('audit 有班費紀錄', Number(sql(`SELECT COUNT(*) FROM audit_log WHERE class_id='demo' AND action LIKE '%Fund%';`)) >= 4);
 
+// 公庫淨額：公式與組成增量（自訂欠費 +$12.34、錢包負債 +$50）
+const fNet0 = res(await gas('adminGetFund', {}, admin));
+check('淨額公式=帳面+應收-錢包負債-應付店家', fNet0.netCents === fNet0.bookCents + fNet0.receivableCents - fNet0.walletLiabilityCents - fNet0.payableStoreCents);
+check('應收分列訂單+自訂', fNet0.receivableCents === fNet0.receivableOrderCents + fNet0.receivableCustomCents);
+check('應付店家=今日+未來-今日起付店家（不為負）', fNet0.payableStoreCents === Math.max(0, fNet0.payableTodayCents + fNet0.payableFutureCents - fNet0.storePaidUpcomingCents));
+sql(`INSERT INTO custom_debts (id,class_id,creditor_id,debtor_id,amount_cents,note,is_settled,created_at,updated_at) VALUES ('fund-test-debt','demo','${uids[1]}','${uid}',1234,'測試',0,${now},${now}); UPDATE users SET wallet_balance_cents=wallet_balance_cents+5000 WHERE id='${uid}';`);
+const fNet1 = res(await gas('adminGetFund', {}, admin));
+check('自訂欠費進應收 +$12.34', fNet1.receivableCustomCents - fNet0.receivableCustomCents === 1234);
+check('錢包負債 +$50', fNet1.walletLiabilityCents - fNet0.walletLiabilityCents === 5000);
+check('淨額增量 = +12.34-50', fNet1.netCents - fNet0.netCents === 1234 - 5000);
+sql(`DELETE FROM custom_debts WHERE id='fund-test-debt'; UPDATE users SET wallet_balance_cents=wallet_balance_cents-5000 WHERE id='${uid}';`);
+
 // 清理
 sql(`DELETE FROM transactions WHERE id LIKE 'fund-test-%'; DELETE FROM orders WHERE id LIKE 'fund-test-%'; DELETE FROM fund_entries WHERE class_id='demo';`);
 const users = res(await gas('adminListUsers', {}, admin)).users || [];
