@@ -904,7 +904,7 @@ export const adminActions = {
   async adminResetAllData(data, ctx) {
     if (data.confirm !== 'RESET-ALL') throw appError('INVALID_INPUT', '請傳入 confirm=RESET-ALL 以確認清除全部資料。');
     // 刪除順序子表先行（migration 0004 起 FK 強制執行，父表先刪會被 RESTRICT 擋下）
-    const tables = ['user_annual_reports', 'transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog', 'admin_activity_days', 'temp_admin_grants'];
+    const tables = ['user_annual_reports', 'transactions', 'verification_records', 'orders', 'votes', 'duty_assignments', 'leave_requests', 'custom_debts', 'menu_recommendations', 'sessions', 'menu_items', 'recurring_menu', 'stores', 'calendar_event_logs', 'calendar_events', 'holidays', 'auth_tokens', 'audit_log', 'changelog', 'admin_activity_days', 'temp_admin_grants', 'fund_entries'];
     // 單一 batch 原子清除（中途失敗整批 rollback，不留半套資料）
     await ctx.db.batch([
       ...tables.map((t) => stmt(ctx.db, `DELETE FROM ${t} WHERE class_id = ?`, [ctx.classId])),
@@ -1266,5 +1266,101 @@ export const adminActions = {
     const r = await coreActions.adminBatchSaveMenuItems({ ...data, items: data.items.map((i) => (i && typeof i === 'object' && !Array.isArray(i) ? { ...i, menuDate: '1970-01-01' } : i)) }, ctx);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminImportVendorMenu', 'store', data.storeId || '', { saved: r.saved, generalMenu: true });
     return r;
+  },
+
+  // ---- 班費總帳（2026-12-29，僅 Admin；臨時管理員禁止，見 roles.js TEMP_ADMIN_FORBIDDEN）----
+  // 聚合口徑（避免重複計算，詳見 docs/API.md）：
+  // - 累計現金結清（直接現金）= 未刪除訂單現金成分 SUM(MAX(prior_paid-wallet_paid,0))
+  //   減「儲值抵欠款」交易額。settleCash/繳清/週結算不寫 Cash 交易、只改 prior_paid，
+  //   故以訂單現況聚合；部分繳費亦含在 prior_paid。錢包抵扣、請客折抵不是現金，不計。
+  //   已刪除訂單視為現金已退回，不計。
+  // - 累計儲值 = transactions kind='TopUp' 總額（儲值當下收的全部現金；
+  //   其中抵欠款部分已從現金結清扣除，不重複）。
+  // - 手動調帳（Manual）不視為現金流入；若實際有收現金，用期初調整對齊。
+  // - 帳面應有 = 期初調整 + 現金結清 + 儲值 - 支出；差額 = 實點 - 帳面（負數＝不足）。
+  async adminGetFund(_data, ctx) {
+    const [agg, entries, users] = await Promise.all([
+      qOne(ctx.db, `SELECT
+        (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0) AS order_cash_cents,
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'Cash' AND note = '儲值抵欠款') AS topup_applied_cents,
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'TopUp') AS topup_cents,
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'expense' AND is_deleted = 0) AS expense_cents,
+        (SELECT COALESCE(SUM(amount_cents), 0) FROM fund_entries WHERE class_id = ? AND type = 'adjustment' AND is_deleted = 0) AS opening_cents`,
+        [ctx.classId, ctx.classId, ctx.classId, ctx.classId, ctx.classId]),
+      qAll(ctx.db, `SELECT * FROM fund_entries WHERE class_id = ? AND is_deleted = 0 ORDER BY created_at DESC LIMIT 200`, [ctx.classId]),
+      qAll(ctx.db, 'SELECT id, seat_no, student_name FROM users WHERE class_id = ?', [ctx.classId]),
+    ]);
+    const userById = new Map(users.map((u) => [u.id, u]));
+    const cashSettledCents = Number(agg?.order_cash_cents || 0) - Number(agg?.topup_applied_cents || 0);
+    const topUpCents = Number(agg?.topup_cents || 0);
+    const expenseCents = Number(agg?.expense_cents || 0);
+    const openingCents = Number(agg?.opening_cents || 0);
+    const bookCents = openingCents + cashSettledCents + topUpCents - expenseCents;
+    const lastCount = entries.find((e) => e.type === 'count') || null;
+    const countedCents = lastCount ? Number(lastCount.amount_cents) : null;
+    const diffCents = countedCents === null ? null : countedCents - bookCents;
+    return {
+      opening: money(openingCents), openingCents,
+      cashSettled: money(cashSettledCents), cashSettledCents,
+      topUp: money(topUpCents), topUpCents,
+      expense: money(expenseCents), expenseCents,
+      book: money(bookCents), bookCents,
+      counted: countedCents === null ? null : money(countedCents), countedCents,
+      countedAt: lastCount ? Number(lastCount.created_at) : null,
+      diff: diffCents === null ? null : money(diffCents), diffCents,
+      entries: entries.map((e) => ({
+        id: e.id, type: e.type, category: e.category || '',
+        amount: money(e.amount_cents), amountCents: Number(e.amount_cents),
+        entryDate: e.entry_date || '', note: e.note || '',
+        createdBy: e.created_by, createdBySeatNo: userById.get(e.created_by)?.seat_no || '',
+        createdByName: userById.get(e.created_by)?.student_name || '',
+        mine: e.created_by === ctx.user.id, createdAt: Number(e.created_at),
+      })),
+    };
+  },
+  async adminAddFundExpense(data, ctx) {
+    const amountCents = reqMoney(data.amount, { name: '支出金額' });
+    const category = ['store', 'refund', 'other'].includes(data.category) ? data.category : 'other';
+    const entryDate = data.entryDate ? String(data.entryDate) : taipeiDateString();
+    if (!isValidDateStr(entryDate)) throw appError('INVALID_INPUT', '支出日期不正確。');
+    const note = reqStr(data.note || '', 200);
+    const id = uuid(); const now = nowMs();
+    await qRun(ctx.db, `INSERT INTO fund_entries (id, class_id, type, category, amount_cents, entry_date, note, created_by, is_deleted, created_at, updated_at)
+      VALUES (?, ?, 'expense', ?, ?, ?, ?, ?, 0, ?, ?)`, [id, ctx.classId, category, amountCents, entryDate, note, ctx.user.id, now, now]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminAddFundExpense', 'fund_entry', id, { amountCents, category, entryDate, note });
+    return { ok: true, id };
+  },
+  async adminDeleteFundExpense(data, ctx) {
+    const id = reqId(data.id, '支出 id');
+    const entry = await qOne(ctx.db, `SELECT * FROM fund_entries WHERE id = ? AND class_id = ? AND type = 'expense' AND is_deleted = 0`, [id, ctx.classId]);
+    if (!entry) throw appError('NOT_FOUND', '找不到這筆支出。');
+    // 安全做法：只能刪自己登記的支出（另一位管理員登記的不可刪），軟刪除＋audit。
+    if (entry.created_by !== ctx.user.id) throw appError('FORBIDDEN', '只能刪除自己登記的支出。', 403);
+    await qRun(ctx.db, 'UPDATE fund_entries SET is_deleted = 1, updated_at = ? WHERE id = ? AND is_deleted = 0', [nowMs(), id]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminDeleteFundExpense', 'fund_entry', id, { amountCents: Number(entry.amount_cents), category: entry.category, note: entry.note });
+    return { ok: true };
+  },
+  async adminSetFundOpening(data, ctx) {
+    // 期初調整可正可負（不足先以負數表示）；以「目標值－目前加總」寫一筆調整紀錄保留歷史。
+    const targetCents = reqMoney(data.amount, { allowNegative: true, allowZero: true, min: -100000000, max: 100000000, name: '期初調整' });
+    const note = reqStr(data.note || '', 200) || '期初調整';
+    const cur = await qOne(ctx.db, `SELECT COALESCE(SUM(amount_cents), 0) AS s FROM fund_entries WHERE class_id = ? AND type = 'adjustment' AND is_deleted = 0`, [ctx.classId]);
+    const delta = targetCents - Number(cur?.s || 0);
+    if (delta !== 0) {
+      const id = uuid(); const now = nowMs();
+      await qRun(ctx.db, `INSERT INTO fund_entries (id, class_id, type, category, amount_cents, entry_date, note, created_by, is_deleted, created_at, updated_at)
+        VALUES (?, ?, 'adjustment', '', ?, ?, ?, ?, 0, ?, ?)`, [id, ctx.classId, delta, taipeiDateString(), note, ctx.user.id, now, now]);
+    }
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetFundOpening', 'fund', ctx.classId, { openingCents: targetCents, deltaCents: delta, note });
+    return { ok: true, opening: money(targetCents), openingCents: targetCents };
+  },
+  async adminSetFundCount(data, ctx) {
+    const amountCents = reqMoney(data.amount, { allowZero: true, name: '實點金額' });
+    const note = reqStr(data.note || '', 200) || '盒子實點';
+    const id = uuid(); const now = nowMs();
+    await qRun(ctx.db, `INSERT INTO fund_entries (id, class_id, type, category, amount_cents, entry_date, note, created_by, is_deleted, created_at, updated_at)
+      VALUES (?, ?, 'count', '', ?, ?, ?, ?, 0, ?, ?)`, [id, ctx.classId, amountCents, taipeiDateString(), note, ctx.user.id, now, now]);
+    await audit(ctx.db, ctx.classId, ctx.user.id, 'adminSetFundCount', 'fund_entry', id, { amountCents, note });
+    return { ok: true, counted: money(amountCents), countedCents: amountCents };
   },
 };

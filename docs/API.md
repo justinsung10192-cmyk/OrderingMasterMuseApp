@@ -160,3 +160,26 @@
   2026-12-23 起 audit detail 帶 `created:true/false` 精確區分；歷史紀錄（detail 只有
   seatNo）以「audit 時間與訂單 `created_at` 相差 5 分鐘內且操作者非訂單本人」推定。
   歸屬以場次 `order_date` 在統計範圍內判定，同一訂單只計一次。Top 10 + 本人名次。
+
+## 班費總帳（2026-12-29，僅 Admin）
+
+- 入口：管理區「班費」分頁（僅管理員可見）；幹部、學生、臨時管理員
+  （含啟動中，`TEMP_ADMIN_FORBIDDEN`）後端一律 `FORBIDDEN`。
+- Actions：`adminGetFund`（唯讀，推播門檻豁免）、`adminAddFundExpense`
+  （category: store 付店家/refund 退款/other 其他，含日期/金額/備註）、
+  `adminDeleteFundExpense`（只能刪自己登記的支出，軟刪除＋audit）、
+  `adminSetFundOpening`（期初調整總額，可正可負，預設 0；以差額寫一筆
+  adjustment 紀錄保留歷史）、`adminSetFundCount`（盒子實點，最新一筆生效）。
+  全部寫入 audit_log。資料表 `fund_entries`（migration 0008）。
+- 聚合口徑（現金流入不重複記帳）：
+  - 累計現金結清（直接現金）= 未刪除訂單現金成分
+    `SUM(MAX(prior_paid_cents - wallet_paid_cents, 0))` 減 Cash「儲值抵欠款」
+    交易總額。現金結清/繳清全部/週結算不寫 Cash 交易、只改 `prior_paid`，
+    部分繳費亦含在 `prior_paid`，故以訂單現況聚合。錢包抵扣、請客折抵
+    不是現金不計；已刪除訂單視為現金已退回不計（取消訂單的現金退款
+    不要再登記支出，否則重複扣）。
+  - 累計儲值 = `transactions.kind='TopUp'` 總額（儲值當下收的全部現金；
+    抵欠款部分已從現金結清扣除，不重複計算）。
+  - 手動調帳（Manual）不視為現金流入；實際有收現金時用期初調整對齊。
+  - 帳面應有 = 期初調整 + 現金結清 + 儲值 - 支出；
+    差額 = 實點 - 帳面，負數顯示紅字「不足 $X」。

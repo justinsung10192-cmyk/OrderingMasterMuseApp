@@ -115,4 +115,6 @@ export const TEMP_ADMIN_FORBIDDEN = new Set([
   'adminSetRole', 'adminSetTempAdminAuthorized', 'adminCreateUser', 'adminDeleteUser',
   'adminSetUserDisabled', 'adminResetPassword', 'adminResetAllData', 'adminRestoreBackup',
   'adminExportBackup', 'aiSaveSettings', 'adminSaveSettings',
+  // 班費總帳屬敏感財務：臨時管理員不可看不可改（2026-12-29）
+  'adminGetFund', 'adminAddFundExpense', 'adminDeleteFundExpense', 'adminSetFundOpening', 'adminSetFundCount',
 ]);

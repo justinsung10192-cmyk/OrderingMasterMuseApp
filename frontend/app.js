@@ -142,7 +142,7 @@ const state = {
   config: null, sessionDetail: null, selections: {}, note: '',
   wallet: null, votes: null, calendar: null, changelog: [],
   menuSearch: '', menuOpen: new Set(), menuSearchClosed: new Set(), orderFilter: 'all', userSearch: '', scheduleOpenDates: new Set(), dailyOpenDates: new Set(),
-  admin: { dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0, scheduleError: '', scheduleExtrasError: '' },
+  admin: { fund: null, dashboard: null, dashboardOrdersExpanded: false, schedule: null, catalog: null, users: null, settings: null, leaves: null, scheduleCache: {}, scheduleLoading: false, scheduleSeq: 0, scheduleError: '', scheduleExtrasError: '' },
   verify: null, scanner: null, qrTimer: null, pushSubscribed: null, gateChecking: false, pushBusy: false, pushError: '', pushSwState: 'unknown',
 };
 function setToken(t) { state.token = t || ''; if (t) localStorage.setItem('meal.token', t); else localStorage.removeItem('meal.token'); }
@@ -373,7 +373,7 @@ function render({ scroll = 'preserve' } = {}) {
       <button class="btn block" data-action="refresh">重新載入</button>
       <button class="btn secondary block" data-action="reload-page" style="margin-top:8px">重新整理頁面</button></div>`;
     if (state.view === 'admin') {
-      const tabs = [['dashboard', '總覽'], ['schedule', '排程'], ['menu', '菜單'], ['daily', '每日菜單'], ['users', '帳號'], ['verify', '核銷'], ['leave', '請假'], ['reco', '推薦'], ['treat', '請客'], ['activity', '歷程'], ['settings', '設定']];
+      const tabs = [['dashboard', '總覽'], ['schedule', '排程'], ['menu', '菜單'], ['daily', '每日菜單'], ['users', '帳號'], ['verify', '核銷'], ['leave', '請假'], ['reco', '推薦'], ['treat', '請客'], ...(state.user?.role === 'Admin' ? [['fund', '班費']] : []), ['activity', '歷程'], ['settings', '設定']];
       body = `<div class="tabs admin-tabs" aria-label="管理分頁">${tabs.map(([id, label]) => `<button data-admin-tab="${id}" class="${state.adminTab === id ? 'on' : ''}">${label}</button>`).join('')}</div>` + body;
     }
   }
@@ -1510,10 +1510,11 @@ async function loadAdminTab(tab, opts = {}) {
     else if (tab === 'daily') { const [daily, catalog] = await Promise.all([api('adminGetDailyMenus', { month: state.admin.dailyMonth || taipeiToday().slice(0, 7) }), state.admin.catalog ? Promise.resolve(state.admin.catalog) : api('adminCatalog')]); state.admin.daily = daily; state.admin.catalog = catalog; }
     else if (tab === 'activity') state.admin.activity = await api('adminGetActivityLog', { limit: 50 });
     else if (tab === 'treat') state.admin.treat = await api('adminGetTreatSessions');
+    else if (tab === 'fund') state.admin.fund = await api('adminGetFund');
   } catch (e) { toast(e.message); }
 }
 function renderAdmin() {
-  const tabs = [['dashboard', '總覽'], ['schedule', '排程'], ['menu', '菜單'], ['daily', '每日菜單'], ['users', '帳號'], ['verify', '核銷'], ['leave', '請假'], ['reco', '推薦'], ['treat', '請客'], ['activity', '歷程'], ['settings', '設定']];
+  const tabs = [['dashboard', '總覽'], ['schedule', '排程'], ['menu', '菜單'], ['daily', '每日菜單'], ['users', '帳號'], ['verify', '核銷'], ['leave', '請假'], ['reco', '推薦'], ['treat', '請客'], ...(state.user?.role === 'Admin' ? [['fund', '班費']] : []), ['activity', '歷程'], ['settings', '設定']];
   let body = '';
   const t = state.adminTab;
   const toolbar = (label, buttons) => `<div class="sticky-toolbar admin-toolbar" aria-label="${esc(label)}">${buttons}</div>`;
@@ -1540,6 +1541,48 @@ function renderAdmin() {
       <details class="compact-details scroll-anchor" id="dashboard-orders" open><summary>訂單明細（${esc((d.orders || []).length)} 筆）</summary>${(state.admin.dashboardOrdersExpanded ? (d.orders || []) : (d.orders || []).slice(0, 30)).map((o) => orderCardHtml(o, { title: `${o.seatNo || ''} ${o.studentName || ''}`.trim(), actions: `<button class="btn danger" data-action="admin-cancel-order" data-order="${esc(o.orderId)}">取消此訂單</button>` })).join('') || '<p class="muted">這天尚無訂單。</p>'}${(d.orders || []).length > 30 ? `<button class="btn secondary block" data-action="dashboard-orders-toggle">${state.admin.dashboardOrdersExpanded ? '收合明細（只顯示前 30 筆）' : `顯示全部 ${esc((d.orders || []).length)} 筆明細`}</button>` : ''}</details></div>
       <details class="card compact-details scroll-anchor" id="dashboard-backup"><summary>備份</summary><p class="muted">匯出會分頁下載完整資料（每頁 500 筆），不截斷；密碼雜湊、PIN／QR 雜湊、AI 金鑰已剔除。</p><button class="btn secondary" data-action="export-backup">下載備份（JSON）</button>
       <p class="muted" style="margin-top:8px">還原備份請用離線遷移工具先驗證再匯入；線上還原需在設定頁的「還原備份」區上傳備份檔並輸入確認碼。</p></details>`;
+  } else if (t === 'fund' && state.admin.fund) {
+    const f = state.admin.fund;
+    const neg = (cents, val) => Number(cents) < 0 ? `<b class="neg">${money(val)}</b>` : `<b>${money(val)}</b>`;
+    const catLabel = { store: '付店家', refund: '退款', other: '其他' };
+    const typeLabel = { expense: '支出', adjustment: '期初調整', count: '實點' };
+    body = `<div class="card"><h2>班費總帳</h2>
+      <p class="muted">帳面應有 ＝ 期初調整 ＋ 累計現金結清 ＋ 累計儲值 － 累計支出。錢包抵扣與請客折抵不是現金，不計入；儲值抵欠款不重複計算。</p>
+      <p>期初調整：${neg(f.openingCents, f.opening)}</p>
+      <p>累計現金結清：<b>${money(f.cashSettled)}</b></p>
+      <p>累計儲值：<b>${money(f.topUp)}</b></p>
+      <p>累計支出：<b>-${money(f.expense)}</b></p>
+      <p style="font-size:1.15em">帳面應有金額：${neg(f.bookCents, f.book)}</p>
+      ${f.countedCents === null ? '<p class="muted">盒子實點金額：尚未登記（清算盒子後在下方填入）。</p>'
+        : `<p>盒子實點金額：<b>${money(f.counted)}</b> <span class="muted">（${esc(fmtTaipeiTime(f.countedAt))} 登記）</span></p>
+           ${Number(f.diffCents) < 0 ? `<p class="neg" style="font-size:1.15em"><b>不足 ${money(-f.diff)}</b>（實點比帳面少）</p>`
+             : Number(f.diffCents) > 0 ? `<p style="font-size:1.15em"><b>多出 ${money(f.diff)}</b>（實點比帳面多）</p>`
+             : '<p style="font-size:1.15em"><b>帳實相符</b></p>'}`}
+    </div>
+    <div class="card"><h3>登記支出</h3>
+      <div class="row"><input id="fund-exp-date" type="date" class="field" value="${esc(taipeiToday())}" style="flex:1;margin:0">
+      <select id="fund-exp-cat" class="field" style="flex:1;margin:0" aria-label="支出類別"><option value="store">付店家</option><option value="refund">退款</option><option value="other">其他</option></select></div>
+      <div class="row"><input id="fund-exp-amount" type="number" inputmode="decimal" min="0" step="1" class="field" placeholder="金額（元）" style="flex:1;margin:0">
+      <input id="fund-exp-note" class="field" placeholder="備註（例：付蝦米飯 12/29）" style="flex:2;margin:0"></div>
+      <button class="btn block" data-action="fund-add-expense">登記支出</button>
+    </div>
+    <div class="card"><h3>期初調整</h3>
+      <p class="muted">用來對齊盒子實況，可填負數（不足先以負數表示）。目前期初調整 ${neg(f.openingCents, f.opening)}，填入新的總額後按儲存。</p>
+      <div class="row"><input id="fund-opening" type="number" inputmode="decimal" step="1" class="field" value="${esc(f.opening)}" style="flex:1;margin:0" aria-label="期初調整金額">
+      <button class="btn" data-action="fund-set-opening">儲存期初調整</button></div>
+    </div>
+    <div class="card"><h3>盒子實點</h3>
+      <p class="muted">清算盒子後填入實際金額，系統會算出與帳面的差額。</p>
+      <div class="row"><input id="fund-count" type="number" inputmode="decimal" min="0" step="1" class="field" placeholder="實點金額（元）" value="${f.countedCents === null ? '' : esc(f.counted)}" style="flex:1;margin:0">
+      <button class="btn" data-action="fund-set-count">登記實點</button></div>
+    </div>
+    <div class="card"><h3>歷史紀錄</h3>
+      ${(f.entries || []).map((e) => `<div class="debtor-row"><div><b>${esc(typeLabel[e.type] || e.type)}${e.type === 'expense' ? '・' + esc(catLabel[e.category] || '其他') : ''}</b>
+        <div class="small muted">${esc(e.entryDate || '')} · ${esc(e.createdBySeatNo)} ${esc(e.createdByName)}${e.note ? ' · ' + esc(e.note) : ''}</div></div>
+        <div style="text-align:right">${e.type === 'expense' ? `<b>-${money(e.amount)}</b>` : neg(e.amountCents, e.amount)}
+        ${e.type === 'expense' && e.mine ? `<div><button class="btn danger" data-action="fund-del-expense" data-id="${esc(e.id)}">刪除</button></div>` : ''}</div></div>`).join('') || '<p class="muted">尚無登記紀錄。</p>'}
+      <p class="muted">只能刪除自己登記的支出；刪除會保留稽核紀錄。</p>
+    </div>`;
   } else if (t === 'schedule' && (!state.admin.schedule || (state.admin.scheduleLoading && state.admin.schedule.weekLabel !== state.admin.scheduleWeek))) {
     const wk = state.admin.scheduleWeek || shiftWeekLabel(weekLabelOf(taipeiToday()), 1);
     const dates = weekDates(wk);
@@ -2161,6 +2204,23 @@ document.addEventListener('click', async (e) => {
     else if (a === 'add-item') { const sid = act.dataset.store; const name = $('#ni-name-' + CSS.escape(sid)).value.trim(); const price = Number($('#ni-price-' + CSS.escape(sid)).value); if (!name || !price) { toast('請填品項名與價格。'); return; } await api('adminSaveMenuItem', { storeId: sid, name, price }); toast('品項已新增。'); await loadAdminTab('menu'); render(); }
     else if (a === 'del-item') { if (!confirm('確定刪除此品項？')) return; await api('adminDeleteMenuItem', { itemId: act.dataset.id }); toast('品項已刪除。'); await loadAdminTab('menu'); render(); }
     else if (a === 'toggle-item') { await api('adminSetItemActive', { itemId: act.dataset.id, isActive: act.dataset.on === '1' }); await loadAdminTab('menu'); render(); }
+    else if (a === 'fund-add-expense') {
+      const amount = Number($('#fund-exp-amount').value);
+      if (!(amount > 0)) { toast('請填支出金額。'); return; }
+      await api('adminAddFundExpense', { amount, category: $('#fund-exp-cat').value, entryDate: $('#fund-exp-date').value, note: $('#fund-exp-note').value.trim() });
+      toast('支出已登記。'); await loadAdminTab('fund'); render();
+    }
+    else if (a === 'fund-del-expense') { if (!confirm('確定刪除這筆支出嗎？')) return; await api('adminDeleteFundExpense', { id: act.dataset.id }); toast('支出已刪除。'); await loadAdminTab('fund'); render(); }
+    else if (a === 'fund-set-opening') {
+      const amount = Number($('#fund-opening').value);
+      if (!Number.isFinite(amount)) { toast('請填期初調整金額（可負數）。'); return; }
+      await api('adminSetFundOpening', { amount }); toast('期初調整已儲存。'); await loadAdminTab('fund'); render();
+    }
+    else if (a === 'fund-set-count') {
+      const amount = Number($('#fund-count').value);
+      if (!(amount >= 0) || $('#fund-count').value === '') { toast('請填實點金額。'); return; }
+      await api('adminSetFundCount', { amount }); toast('實點已登記。'); await loadAdminTab('fund'); render();
+    }
     else if (a === 'add-user') {
       const no = $('#nu-no').value.trim(), name = $('#nu-name').value.trim(), pw = $('#nu-pw').value;
       if (!no || !name || !pw) { toast('請填座號、姓名與初始密碼。'); return; }

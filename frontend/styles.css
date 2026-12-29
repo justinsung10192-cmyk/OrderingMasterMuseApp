@@ -477,3 +477,5 @@ body.modal-open{overflow:hidden}
  .w-bar i,.wrapped-progress span.on,.w7 .w-summary{animation:none!important}
  .wrapped-entry{transition:none}
 }
+
+.neg{color:var(--danger)}
