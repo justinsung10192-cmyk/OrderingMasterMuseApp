@@ -471,3 +471,24 @@
   test-global-static PASS；validate 177/177（新增 pushSubscribe 冪等案例）、
   security 47/47、exception 379/379。
 - Pages：sw.js 快取 `ordering-master-v22` → `v23`。
+
+## 幹部入口 bug 修復（2026-12-29）
+
+- 問題：`validateSession` 把 `user.role` 覆寫為有效身分後，`publicUser()` 再跑
+  `effectiveRole()`，Officer/TempAdmin 落到預設 Student，`getBootstrap`/`getMe`
+  回 `role=Student`，前端藏起「幹部」分頁與臨時管理員狀態區（後端權限本身正常）。
+  正式現況：臨時管理員已指定 28、29 號，純幹部 0 人。
+- 修復：`effectiveRole` 冪等化（已是 Officer/TempAdmin 直接回傳）；
+  `validateSession` 對舊 Teacher 同時清幹部/臨時旗標，防重算誤判。
+  前端無變更，sw 維持 v23。
+- 測試：幹部/臨時管理員 63/63（新增 effectiveRole 冪等與
+  getBootstrap/getMe 四身分 role 回歸）、security 47/47、exception 379/379；
+  validate 176/177（「行事曆含新增事件」為跨月日期相依：新增 +3 天落在
+  1 月、查詢 12 月，與本次變更無關）。
+- Worker 重新部署（etag cdbd23a1…，plain_text vars/D1/VAPID secrets/Cron
+  `0 * * * *` 保留驗證）；health ok、CORS 正式 origin 有 ACAO、
+  pushConfigured true。
+- 線上驗證：臨時幹部 98 號登入後 `getBootstrap`/`getMe` 皆回
+  `role=Officer`（前端幹部分頁條件 `role==='Officer'||'TempAdmin'` 成立），
+  `officerGetTodayOrders` 正常；驗證後硬刪除 98 號（含 4 筆 token），
+  users 回 43、殘留 0。未改真實帳號資料。

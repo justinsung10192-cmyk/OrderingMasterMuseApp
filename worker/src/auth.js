@@ -44,6 +44,7 @@ export async function validateSession(db, token) {
   if (user.is_disabled) throw appError('DISABLED', '此帳號已停用。', 403);
   // auth_version：改密碼／重設／停用後舊 token 即失效（舊系統 validate 未檢查）
   if (Number(rec.auth_version || 0) !== Number(user.auth_version || 0)) throw appError('UNAUTHORIZED', '登入狀態已失效，請重新登入。', 401);
+  if (user.role === 'Teacher') { user.is_officer = 0; user.temp_admin_authorized = 0; } // 舊 Teacher 旗標一併清，防 publicUser 重算誤判
   user.role = effectiveRole(user); // 有效身分：Student/Officer/TempAdmin/Admin；舊 Teacher 降為 Student
   return user;
 }

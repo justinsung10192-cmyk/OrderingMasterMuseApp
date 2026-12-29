@@ -3,6 +3,7 @@
 // 老師身分已移除。整合部分建立臨時帳號測完刪除；grant 以 SQL 模擬今日已啟動，不改正式時間。
 import { execFileSync } from 'node:child_process';
 import { tempAdminDecision, taipeiParts } from '../worker/src/roles.js';
+import { effectiveRole, publicUser } from '../worker/src/db.js';
 let pass = 0, fail = 0;
 const check = (name, cond, extra = '') => { if (cond) { pass++; console.log('PASS', name); } else { fail++; console.log('FAIL', name, extra); } };
 const tp = (d, h, m = 0) => Date.UTC(2026, 11, d, h - 8, m); // 2026-12-18 週五、19 週六（台北）
@@ -16,6 +17,20 @@ check('放假日不啟動', D(tp(18, 11), { isHoliday: true }).reason === 'holid
 check('管理員09:59已使用不啟動', D(tp(18, 11), { adminUsedBefore10: true }).reason === 'admin-used');
 check('無臨時管理員身分者不啟動', D(tp(18, 11), { hasAuthorized: false }).reason === 'no-authorized');
 check('taipeiParts 週五', taipeiParts(tp(18, 10)).weekday === 5 && taipeiParts(tp(18, 10)).date === '2026-12-18');
+// 回歸（2026-12-29）：effectiveRole 必須冪等——validateSession 覆寫 role 後
+// publicUser 再算一次，幹部/臨時管理員不可降回 Student（前端會藏起幹部分頁）
+for (const [raw, want] of [
+  [{ role: 'Admin' }, 'Admin'],
+  [{ role: 'Student', is_officer: 1, temp_admin_authorized: 1 }, 'TempAdmin'],
+  [{ role: 'Student', is_officer: 1, temp_admin_authorized: 0 }, 'Officer'],
+  [{ role: 'Student', is_officer: 0, temp_admin_authorized: 0 }, 'Student'],
+  [{ role: 'Teacher', is_officer: 1, temp_admin_authorized: 1 }, 'Student'],
+]) {
+  const once = effectiveRole(raw);
+  // 模擬 validateSession：覆寫 role，舊 Teacher 同時清旗標
+  const sessionUser = { ...raw, role: once, ...(raw.role === 'Teacher' ? { is_officer: 0, temp_admin_authorized: 0 } : {}) };
+  check(`effectiveRole ${JSON.stringify(raw)} = ${want} 且冪等`, once === want && effectiveRole(sessionUser) === want && publicUser(sessionUser).role === want);
+}
 
 const BASE = process.env.BASE || 'http://localhost:8787';
 const DB = process.env.LOCAL_DB || '.wrangler/state/v3/d1/miniflare-D1DatabaseObject/9cc7a7a7e499af9bce6cdef1f42c9c96616f67f1774e88efbf870ebb3bc976da.sqlite';
@@ -68,6 +83,8 @@ check('唯讀回應無錢包總額/未繳名單', !('totalWalletBalance' in res(
 check('未啟動不可看管理總覽', !ok(await gas('adminGetDashboard', {}, tTok)));
 check('未啟動不可儲值', !ok(await gas('adminTopUp', { userId: stu.id, amount: 10 }, tTok)));
 const st0 = await gas('getTempAdminStatus', {}, tTok);
+check('未啟動臨時管理員 getBootstrap/getMe role=TempAdmin', res(await gas('getBootstrap', {}, tTok)).user?.role === 'TempAdmin' && res(await gas('getMe', {}, tTok)).user?.role === 'TempAdmin');
+check('管理員 getBootstrap/getMe role=Admin', res(await gas('getBootstrap', {}, admin)).user?.role === 'Admin' && res(await gas('getMe', {}, admin)).user?.role === 'Admin');
 check('未啟動狀態 isTempAdmin=false 且 role=TempAdmin', ok(st0) && res(st0).isTempAdmin === false && res(st0).role === 'TempAdmin', JSON.stringify(st0.body).slice(0, 200));
 
 // 幹部唯讀邊界
@@ -76,16 +93,19 @@ const oTok = res(oLogin).token;
 await gas('pushSubscribe', { endpoint: `https://push.example.test/officer-test-${Date.now()}`, keys: { p256dh: 'x', auth: 'y' } }, oTok);
 check('幹部查當日訂單', ok(await gas('officerGetTodayOrders', {}, oTok)));
 check('幹部不可看管理總覽', !ok(await gas('adminGetDashboard', {}, oTok)));
+check('幹部 getBootstrap/getMe role=Officer', res(await gas('getBootstrap', {}, oTok)).user?.role === 'Officer' && res(await gas('getMe', {}, oTok)).user?.role === 'Officer');
 check('幹部不可儲值', !ok(await gas('adminTopUp', { userId: stu.id, amount: 10 }, oTok)));
 
 // 學生不可查幹部訂單；舊 Teacher 資料降為學生且無特殊權限
 await gas('adminCreateUser', { studentNo: SEAT_S, studentName: '測試學生', password: 'StudentPass123', role: 'Student' }, admin);
 const stuLogin = await gas('login', { studentNo: SEAT_S, password: 'StudentPass123' });
+check('學生 getBootstrap/getMe role=Student', res(await gas('getBootstrap', {}, res(stuLogin).token)).user?.role === 'Student' && res(await gas('getMe', {}, res(stuLogin).token)).user?.role === 'Student');
 check('學生不可查幹部訂單', ok(stuLogin) && !ok(await gas('officerGetTodayOrders', {}, res(stuLogin).token)));
 const tmpStu = await bySeat(admin, SEAT_S);
 sql(`UPDATE users SET role='Teacher', is_officer=1, temp_admin_authorized=1 WHERE id='${tmpStu.id}';`);
 const legacyLogin = await gas('login', { studentNo: SEAT_S, password: 'StudentPass123' });
 check('舊 Teacher 資料登入降為學生', ok(legacyLogin) && res(legacyLogin).user?.role === 'Student', JSON.stringify(legacyLogin.body).slice(0, 200));
+check('舊 Teacher getBootstrap/getMe role=Student', res(await gas('getBootstrap', {}, res(legacyLogin).token)).user?.role === 'Student' && res(await gas('getMe', {}, res(legacyLogin).token)).user?.role === 'Student');
 check('舊 Teacher 無幹部/臨時權限', !ok(await gas('officerGetTodayOrders', {}, res(legacyLogin).token)) && !ok(await gas('calendarLogs', {}, res(legacyLogin).token)));
 sql(`UPDATE users SET role='Student', is_officer=0, temp_admin_authorized=0 WHERE id='${tmpStu.id}';`);
 
@@ -107,6 +127,7 @@ sql(`INSERT OR REPLACE INTO temp_admin_grants (class_id, grant_date, activated_a
 const st = await gas('getTempAdminStatus', {}, tTok);
 check('臨時管理員狀態 active', ok(st) && res(st).isTempAdmin === true, JSON.stringify(st.body).slice(0, 200));
 check('啟動中可日常操作（儲值）', ok(await gas('adminTopUp', { userId: stu.id, amount: 1 }, tTok)));
+check('啟動中臨時管理員 getBootstrap/getMe role=TempAdmin', res(await gas('getBootstrap', {}, tTok)).user?.role === 'TempAdmin' && res(await gas('getMe', {}, tTok)).user?.role === 'TempAdmin');
 check('啟動中可看管理總覽', ok(await gas('adminGetDashboard', {}, tTok)));
 check('臨時管理員不可改身分', !ok(await gas('adminSetRole', { userId: stu.id, role: 'Admin' }, tTok)));
 check('臨時管理員不可改授權', !ok(await gas('adminSetTempAdminAuthorized', { userId: tempUser.id, authorized: false }, tTok)));

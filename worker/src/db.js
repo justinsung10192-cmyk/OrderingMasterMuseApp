@@ -47,6 +47,9 @@ export async function audit(db, classId, actorId, action, targetType = '', targe
 export function effectiveRole(u) {
   if (!u) return 'Student';
   if (u.role === 'Admin') return 'Admin';
+  // 冪等：validateSession 已把 role 覆寫為有效身分，publicUser 再算一次不可降回 Student
+  // （2026-12-29 修：幹部/臨時管理員 getBootstrap/getMe 回 Student，前端藏起幹部分頁）。
+  if (u.role === 'Officer' || u.role === 'TempAdmin') return u.role;
   if (u.role === 'Student' && Number(u.is_officer) === 1 && Number(u.temp_admin_authorized) === 1) return 'TempAdmin';
   if (u.role === 'Student' && Number(u.is_officer) === 1) return 'Officer';
   return 'Student';
