@@ -1554,15 +1554,17 @@ function renderAdmin() {
       <p>累計支出：<b>-${money(f.expense)}</b></p>
       <p>盒子帳面現金：${neg(f.bookCents, f.book)}</p>
       <p>錢包儲值餘額（扣除）：<b>-${money(f.walletLiability)}</b> <span class="muted">（${esc(f.walletPeople)} 人有餘額，同學預付）</span></p>
-      <p style="font-size:1.3em">公庫現在的錢：${neg(f.fundNowCents, f.fundNow)}</p>
-      ${f.countedCents === null ? '<p class="muted">盒子實點金額：尚未登記（清算盒子後在下方填入）。</p>'
-        : `<p>盒子實點金額：<b>${money(f.counted)}</b> <span class="muted">（${esc(fmtTaipeiTime(f.countedAt))} 登記）</span></p>
+      <p style="font-size:1.3em">現在的錢：${neg(f.fundNowCents, f.fundNow)}</p>
+      <p style="font-size:1.3em">全部結算後公庫淨額：${neg(f.netCents, f.net)}</p>
+      <p class="muted">全部結算後 ＝ 現在的錢 ＋ 應收欠費 ${money(f.receivable)}（未付清訂單 ${money(f.receivableOrders)} ${esc(f.receivableOrderPeople)} 人 ${esc(f.receivableOrderCount)} 筆＋自訂欠費 ${money(f.receivableCustom)} ${esc(f.receivableCustomPeople)} 人 ${esc(f.receivableCustomCount)} 筆）－ 應付店家 ${money(f.payableStore)}（今日已訂 ${money(f.payableToday)}＋未來已訂 ${money(f.payableFuture)}－今日起已付店家 ${money(f.storePaidUpcoming)}）。錢包餘額已在「現在的錢」扣除，不重複扣。應付假設：過去場次店家款視為已付（系統不知道是否已付店家，以支出登記為準）。</p>
+      ${f.countedCents === null ? '<p class="muted">盒子實點金額：尚未登記（清算盒子後在下方填入）。實點對的是盒子現金（期初＋已收－已支出，未扣錢包餘額）。</p>'
+        : `<p>盒子實點金額：<b>${money(f.counted)}</b>（對盒子帳面現金 ${money(f.book)}，未扣錢包餘額） <span class="muted">（${esc(fmtTaipeiTime(f.countedAt))} 登記）</span></p>
            ${Number(f.diffCents) < 0 ? `<p class="neg" style="font-size:1.15em"><b>不足 ${money(-f.diff)}</b>（實點比帳面少）</p>`
              : Number(f.diffCents) > 0 ? `<p style="font-size:1.15em"><b>多出 ${money(f.diff)}</b>（實點比帳面多）</p>`
              : '<p style="font-size:1.15em"><b>帳實相符</b></p>'}`}
     </div>
-    <div class="card"><h3>參考資訊（未計入上方金額）</h3>
-      <p class="muted">以下僅供參考，未計入上方金額：欠費還沒收到不加、接下來要付的不預扣。（錢包儲值餘額已在上方扣除，不在此列）</p>
+    <div class="card"><h3>組成明細</h3>
+      <p class="muted">「現在的錢」未計入欠費與未來支出；「全部結算後公庫淨額」才把應收與應付算進去。</p>
       <p class="small">欠費總額 ${money(f.receivable)}（未付清訂單 ${money(f.receivableOrders)}，${esc(f.receivableOrderPeople)} 人 ${esc(f.receivableOrderCount)} 筆；自訂欠費 ${money(f.receivableCustom)}，${esc(f.receivableCustomPeople)} 人 ${esc(f.receivableCustomCount)} 筆）</p>
       <p class="small">接下來應付店家約 ${money(f.payableStore)}（今日場次已訂 ${money(f.payableToday)} ${esc(f.payableTodayCount)} 筆；未來場次已訂 ${money(f.payableFuture)}，${esc(f.payableFutureSessions)} 個場次 ${esc(f.payableFutureCount)} 筆；今日起已登記付店家 ${money(f.storePaidUpcoming)}）</p>
       <p class="small muted">應付假設：過去場次店家款視為已付（系統不知道是否已付店家，以支出登記為準）。</p>
