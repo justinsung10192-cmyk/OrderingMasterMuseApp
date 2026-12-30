@@ -1276,8 +1276,9 @@ export const adminActions = {
   //   + baseline 後手動調整（adjustment，僅供對帳修正）。
   // 流入增量以聚合快照差額計算：baseline entry 的 meta_json 存起點當下
   // 「訂單現金成分 - 儲值抵欠款 + 儲值總額」聚合值，之後以目前聚合減快照。
-  // 刪單/取消已繳現金訂單會使聚合下降＝現金退回自動扣錢盒（不要再登記退款支出，否則重複扣）；
-  // 退錢包（wallet_paid 部分）不影響錢盒、只增加儲值金負債，總結算自動反映。
+  // 2026-12-30 退費定版：取消/刪單現金成分退成儲值金進錢包，現金留在錢盒，
+  // 故聚合含已刪除訂單現金成分（不扣錢盒），儲值金負債增加、總結算自動反映；
+  // 不要再登記退款支出，否則重複扣。正式 baseline 快照已同步加上歷史已刪現金成分。
   // 總結算餘額（自動計算）= 錢盒 + 總收入（應收欠費：未付清訂單 + 自訂欠費）
   //   - 每天場次支出（應付店家：今日+未來已訂 - 今日起付店家登記；過去場次視為已付）
   //   - 儲值金（全班錢包餘額） - 欠班費（系統外應付，payable 登記，償還以支出登記）。
@@ -1286,7 +1287,7 @@ export const adminActions = {
     const today = taipeiDateString();
     const [agg, baseline, users] = await Promise.all([
       qOne(ctx.db, `SELECT
-        (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0) AS order_cash_cents,
+        (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ?) AS order_cash_cents,
         (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'Cash' AND note = '儲值抵欠款') AS topup_applied_cents,
         (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'TopUp') AS topup_cents`,
         [ctx.classId, ctx.classId, ctx.classId]),
@@ -1423,7 +1424,7 @@ export const adminActions = {
     const boxCents = reqMoney(data.amount, { allowZero: true, name: '錢盒起點金額' });
     const note = reqStr(data.note || '', 200) || '錢盒起點';
     const agg = await qOne(ctx.db, `SELECT
-      (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ? AND is_deleted = 0) AS order_cash_cents,
+      (SELECT COALESCE(SUM(MAX(prior_paid_cents - wallet_paid_cents, 0)), 0) FROM orders WHERE class_id = ?) AS order_cash_cents,
       (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'Cash' AND note = '儲值抵欠款') AS topup_applied_cents,
       (SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE class_id = ? AND kind = 'TopUp') AS topup_cents`,
       [ctx.classId, ctx.classId, ctx.classId]);

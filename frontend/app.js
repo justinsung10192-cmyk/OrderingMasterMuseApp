@@ -697,7 +697,7 @@ async function openSession(sessionId, adminSeat) {
     };
     const cancelBtn = $('#btn-cancel-order');
     if (cancelBtn && existing && !adminSeat) cancelBtn.onclick = async () => {
-      if (!confirm('確定取消這筆訂單嗎？已扣款項會退回錢包。')) return;
+      if (!confirm('確定取消這筆訂單嗎？退費會退成儲值金進錢包。')) return;
       try { await api('deleteOrder', { sessionId, orderId: existing.orderId }); toast('訂單已取消，已退費。'); closeModal(); await bootstrap(); render(); } catch (e) { toast(e.message); }
     };
   };
@@ -1567,7 +1567,7 @@ function renderAdmin() {
       <div class="row"><input id="fund-exp-amount" type="number" inputmode="decimal" min="0" step="1" class="field" placeholder="金額（元）" style="flex:1;margin:0">
       <input id="fund-exp-note" class="field" placeholder="備註（例：付蝦米飯 12/29）" style="flex:2;margin:0"></div>
       <button class="btn block" data-action="fund-add-expense">登記支出</button>
-      <p class="muted">取消已繳現金的訂單，錢盒會自動扣回，不要再登記退款支出。退回錢包的退款不扣錢盒、會增加儲值金。</p>
+      <p class="muted">取消訂單的退費一律退成儲值金進錢包（含現金繳的），現金留在錢盒、儲值金增加，不要再登記退款支出。</p>
     </div>
     <div class="card"><h3>盒子實點</h3>
       <p class="muted">清算盒子後填入實際金額，系統會算出與錢盒的差額。</p>
@@ -2358,7 +2358,7 @@ document.addEventListener('click', async (e) => {
       if (!sessionId) return;
       try { await openSession(sessionId, seat); } catch (e) { toast(e.message); }
     }
-    else if (a === 'admin-cancel-order') { if (!confirm('確定取消這筆訂單嗎？已扣款項會退回錢包。')) return; const r = await api('adminCancelOrder', { orderId: act.dataset.order }); toast(`訂單已取消，退款 $${r.refunded}。`); await loadAdminTab('dashboard'); render(); }
+    else if (a === 'admin-cancel-order') { if (!confirm('確定取消這筆訂單嗎？退費會退成儲值金進錢包。')) return; const r = await api('adminCancelOrder', { orderId: act.dataset.order }); toast(`訂單已取消，退款 $${r.refunded}。`); await loadAdminTab('dashboard'); render(); }
     else if (a === 'del-user') { if (!confirm('確定刪除此帳號嗎？帳號會停用，歷史訂單保留。')) return; await api('adminDeleteUser', { userId: act.dataset.id }); toast('帳號已刪除（停用）。'); await loadAdminTab('users'); render(); }
     else if (a === 'duty-exempt') { await api('adminSetDutyExempt', { userId: act.dataset.id, dutyExempt: act.dataset.on === '1' }); toast('已更新。'); await loadAdminTab('users'); render(); }
     else if (a === 'manual-balance') {

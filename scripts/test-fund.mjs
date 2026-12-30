@@ -28,8 +28,9 @@ check('欠班費 700', f0.classDebtCents === 70000);
 check('總結算公式=錢盒+應收-應付店家-儲值金-欠班費',
   f0.netCents === f0.boxCents + f0.receivableCents - f0.payableStoreCents - f0.walletLiabilityCents - f0.classDebtCents);
 
-// baseline 後繳款進錢盒：現金結清 $90、錢包$50+現金$30、請客$100、已刪除現金$70（不計）、
-// 儲值 $200 其中抵欠款 $60（訂單現金成分含 $60）。流入增量 = 90+30+60-60+200 = $320。
+// baseline 後繳款進錢盒：現金結清 $90、錢包$50+現金$30、請客$100、
+// 已刪除現金$70（2026-12-30 起現金退費轉儲值，現金留在錢盒，計入）、
+// 儲值 $200 其中抵欠款 $60（訂單現金成分含 $60）。流入增量 = 90+30+70+60-60+200 = $390。
 const uid = sql(`SELECT id FROM users WHERE class_id='demo' AND student_no='01';`);
 const sids = sql(`SELECT id FROM sessions WHERE class_id='demo' LIMIT 5;`).split('\n').filter(Boolean);
 const uids = sql(`SELECT id FROM users WHERE class_id='demo' LIMIT 5;`).split('\n').filter(Boolean);
@@ -44,21 +45,43 @@ sql(`INSERT INTO transactions (id,class_id,user_id,order_id,amount_cents,kind,no
  ('fund-test-topup','demo','${uid}',NULL,20000,'TopUp','儲值',${now}),
  ('fund-test-applied','demo','${uid}','${oid(4)}',6000,'Cash','儲值抵欠款',${now});`);
 const f1 = await fund(admin);
-check('繳款進錢盒 +$320（錢包/請客/刪除/儲值抵欠不重複）', f1.boxCents - f0.boxCents === 32000, `${f0.boxCents}->${f1.boxCents}`);
-check('流入增量 $320', f1.inflowSinceCents === 32000);
+check('繳款進錢盒 +$390（錢包/請客/儲值抵欠不重複，刪單現金退儲值留盒）', f1.boxCents - f0.boxCents === 39000, `${f0.boxCents}->${f1.boxCents}`);
+check('流入增量 $390', f1.inflowSinceCents === 39000);
 
-// 刪單退款：已繳現金 $90 訂單刪除 → 錢盒自動扣回 $90
+// 刪單退款（2026-12-30 定版）：現金退成儲值金，現金留在錢盒 → 錢盒不變
 sql(`UPDATE orders SET is_deleted=1 WHERE id='${oid(0)}';`);
 const f1b = await fund(admin);
-check('刪單現金退款錢盒 -$90', f1b.boxCents - f1.boxCents === -9000);
+check('刪單現金退儲值錢盒不變', f1b.boxCents === f1.boxCents);
 sql(`UPDATE orders SET is_deleted=0 WHERE id='${oid(0)}';`);
+
+// 現金退費轉儲值實測：部分繳費現金 $110（總額 $210）取消 → 錢包 +$110、寫 Refund 交易、錢盒不變、儲值金 +$110
+const refundUid = uids[4];
+sql(`INSERT INTO orders (id,class_id,session_id,user_id,items_json,total_cents,prior_paid_cents,wallet_paid_cents,treat_covered_cents,payment_status,pickup_status,note,is_deleted,created_at,updated_at) VALUES ('fund-test-refund','demo','${sids[4]}','${refundUid}','[]',21000,11000,0,0,'PartiallyPaid','Pending','',0,${now},${now});`);
+const walletBefore = Number(sql(`SELECT wallet_balance_cents FROM users WHERE id='${refundUid}';`));
+const fR0 = await fund(admin);
+check('取消部分繳費訂單', ok(await gas('adminCancelOrder', { orderId: 'fund-test-refund' }, admin)));
+const fR1 = await fund(admin);
+check('現金退費進錢包 +$110', Number(sql(`SELECT wallet_balance_cents FROM users WHERE id='${refundUid}';`)) - walletBefore === 11000);
+check('現金退費交易紀錄', sql(`SELECT amount_cents||'|'||note FROM transactions WHERE order_id='fund-test-refund' AND kind='Refund';`) === '11000|訂單取消退款（現金退費轉儲值）');
+check('現金退儲值錢盒不變、儲值金 +$110', fR1.boxCents === fR0.boxCents && fR1.walletLiabilityCents - fR0.walletLiabilityCents === 11000);
+sql(`UPDATE users SET wallet_balance_cents=wallet_balance_cents-11000 WHERE id='${refundUid}'; DELETE FROM transactions WHERE order_id='fund-test-refund';`);
+
+// 混合付款＋請客：總額 $100、已付 $80（錢包 $30＋現金 $50）、請客 $20 → 退 $60 進錢包（錢包 $30＋現金轉儲值 $30）
+const mixUid = uids[3];
+sql(`INSERT INTO orders (id,class_id,session_id,user_id,items_json,total_cents,prior_paid_cents,wallet_paid_cents,treat_covered_cents,payment_status,pickup_status,note,is_deleted,created_at,updated_at) VALUES ('fund-test-refund-mix','demo','${sids[4]}','${mixUid}','[]',10000,8000,3000,2000,'PartiallyPaid','Pending','',0,${now},${now});`);
+const mixBefore = Number(sql(`SELECT wallet_balance_cents FROM users WHERE id='${mixUid}';`));
+check('取消混合付款訂單', ok(await gas('adminCancelOrder', { orderId: 'fund-test-refund-mix' }, admin)));
+check('混合退費進錢包 +$60（請客不退）', Number(sql(`SELECT wallet_balance_cents FROM users WHERE id='${mixUid}';`)) - mixBefore === 6000);
+check('混合退費兩筆交易', sql(`SELECT GROUP_CONCAT(amount_cents,',') FROM (SELECT amount_cents FROM transactions WHERE order_id='fund-test-refund-mix' AND kind='Refund' ORDER BY amount_cents);`) === '3000,3000');
+sql(`UPDATE users SET wallet_balance_cents=wallet_balance_cents-6000 WHERE id='${mixUid}'; DELETE FROM transactions WHERE order_id='fund-test-refund-mix';`);
+const fR2 = await fund(admin);
 
 // 支出扣錢盒 + 實點差額
 const exp = await gas('adminAddFundExpense', { amount: 100, category: 'store', entryDate: '2026-12-29', note: '測試付店家' }, admin);
 check('登記支出', ok(exp));
 check('實點登記', ok(await gas('adminSetFundCount', { amount: 1 }, admin)));
 const f2 = await fund(admin);
-check('支出扣錢盒 -$100', f2.boxCents === f1.boxCents - 10000);
+check('支出扣錢盒 -$100', f2.boxCents === fR2.boxCents - 10000);
 check('差額=實點-錢盒（不足為負）', f2.diffCents === f2.countedCents - f2.boxCents && f2.diffCents < 0);
 check('負支出拒絕', !ok(await gas('adminAddFundExpense', { amount: -5 }, admin)));
 check('負實點拒絕', !ok(await gas('adminSetFundCount', { amount: -1 }, admin)));

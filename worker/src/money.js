@@ -150,17 +150,21 @@ export async function settleOrder(db, { classId, userId, session: sessionIn, tot
   return { orderId: newOrderId, walletBalanceCents: balance, paymentStatus: status };
 }
 
-// 取消訂單並退款（軟刪除，保留對帳鏈；退「實際支付」= prior_paid - treat_covered）
+// 取消訂單並退款（軟刪除，保留對帳鏈；退「實際支付」= prior_paid - treat_covered）。
+// 2026-12-30 使用者定版：現金成分一律退成儲值金進錢包（寫 Refund 交易、備註標明
+// 「現金退費轉儲值」），不再由管理員另還現金；錢包成分退回錢包。請客折抵不退。
+// 現金留在錢盒變成儲值金負債，班費聚合含已刪訂單現金成分，錢盒不重複扣。
 export async function refundOrder(db, { classId, userId, orderId, note = '訂單取消退款' }) {
   const order = await qOne(db, 'SELECT * FROM orders WHERE id = ? AND user_id = ? AND class_id = ? AND is_deleted = 0', [orderId, userId, classId]);
   if (!order) throw appError('ORDER_NOT_FOUND', '找不到訂單。');
   const user = await qOne(db, 'SELECT * FROM users WHERE id = ?', [userId]);
   const refundWallet = Number(order.wallet_paid_cents || 0);
   const refundTotal = Math.max(0, Number(order.prior_paid_cents || 0) - Number(order.treat_covered_cents || 0));
+  const refundCash = Math.max(0, refundTotal - refundWallet);
   const session = await qOne(db, 'SELECT * FROM sessions WHERE id = ?', [order.session_id]);
   const now = nowMs();
   const oldBalance = Number(user.wallet_balance_cents || 0);
-  const balance = oldBalance + refundWallet;
+  const balance = oldBalance + refundWallet + refundCash;
   const oldVersion = Number(user.version || 0);
   const guardParams = [userId, oldVersion + 1];
   const stmts = [
@@ -175,8 +179,9 @@ export async function refundOrder(db, { classId, userId, orderId, note = '訂單
       [Number(order.treat_covered_cents || 0), now, session.id, ...guardParams]));
   }
   if (refundWallet > 0) stmts.push(txStmtGuarded(db, classId, userId, orderId, refundWallet, 'Refund', note, now, claimGuard, guardParams));
+  if (refundCash > 0) stmts.push(txStmtGuarded(db, classId, userId, orderId, refundCash, 'Refund', `${note}（現金退費轉儲值）`, now, claimGuard, guardParams));
   await checkedBatch(db, stmts, 'refund');
-  return { walletBalanceCents: balance, refundedCents: refundTotal, refundedWalletCents: refundWallet };
+  return { walletBalanceCents: balance, refundedCents: refundTotal, refundedWalletCents: refundWallet, refundedCashCents: refundCash };
 }
 
 // 儲值：先按建立時間抵最舊現金欠單，剩餘入錢包（舊 fn_topup 最終版語意：只抵 order_date <= 今天的欠單）

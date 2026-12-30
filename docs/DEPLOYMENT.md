@@ -535,3 +535,27 @@
   與本次無關）。Worker 部署保留 plain_text vars/D1/VAPID（inherit）/Cron
   `0 * * * *`，health/CORS/pushConfigured 正常；Pages sw v25 線上確認。
   GitHub commit 794bf35b（後續實點顯示小修與本紀錄另推）。
+
+## 現金退費退儲值（2026-12-30，sw v26）
+
+- 使用者定版：「現金退費是要退成儲值金」。`refundOrder` 改為現金成分
+  退成儲值金進錢包（寫 `Refund` 交易、備註「…（現金退費轉儲值）」），
+  錢包成分退回錢包，請客折抵不退、部分繳費只退已繳；取消場次/刪單/
+  請假取消共用此路徑，畫面退款總額與實際一致。班費聚合改含已刪除
+  訂單現金成分（現金留在錢盒、儲值金負債增加，不重複扣錢盒；不要再
+  登記退款支出）。
+- 補退 2026-12-28 廣東仁記燒臘取消場次現金 $415 進錢包：11 號 $100、
+  20 號 $105、24 號 $110（部分繳費）、31 號 $100，四人錢包原皆 $0，
+  補退前查證無既有 Refund 紀錄；audit `adminRefundCashToWallet` 留痕。
+  baseline 快照 inflowCents 同步 $30,498 → $31,108（+$610 歷史已刪訂單
+  現金成分，audit `adminSyncFundBaselineInflow`），錢盒不變。
+- 正式驗證（臨時管理員 99 號，測完硬刪除 users 回 43、殘留 0）：
+  錢盒 $876（不變）、應收 $2,535、應付店家 $1,960、儲值金 $1,046
+  （補退前 $631，+$415）、欠班費 $700、**總結算餘額 -$295**
+  （補退前 $120，-$415）。Worker 部署保留 plain_text vars
+  （ALLOWED_ORIGINS/APP_NAME/TIMEZONE）、D1 binding、VAPID secrets
+  （inherit）、Cron `0 * * * *`；health ok、CORS 正式 origin 有 ACAO、
+  pushConfigured true；Pages sw v26。
+- 測試：test-fund 45/45、幹部 63/63、security 47/47、exception 379/379、
+  global-static/push-gate PASS；validate 176/177（行事曆跨月日期相依，
+  與本次無關）。
