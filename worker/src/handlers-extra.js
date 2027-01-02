@@ -361,15 +361,19 @@ export const extraActions = {
   },
 
   // ---- 學校菜單爬蟲（雄中合作社午餐便當菜單；與舊系統相同來源）----
-  async lunchCrawlVendors(_data, ctx) {
-    const { vendors, month } = await loadCrawlIndex();
+  // 來源依供餐年月列廠商（2027-01 只有大家鐵路／太師傅／米寶三家，屬來源本身）。
+  // 2027-01-02 修：月份參數實際向來源查詢該月（舊版只改 AI 標籤、永遠抓當月），
+  // 指定廠商在該月不存在時明確報錯，不再靜默改抓第一家。
+  async lunchCrawlVendors(data, ctx) {
+    const { vendors, month } = await loadCrawlIndex(/^\d{4}-\d{2}$/.test(data?.month || '') ? data.month : '');
     return { vendors, month };
   },
   async lunchCrawlMenu(data, ctx) {
-    const { vendors, month } = await loadCrawlIndex();
+    const wantMonth = /^\d{4}-\d{2}$/.test(data.month || '') ? data.month : '';
+    const { vendors, month } = await loadCrawlIndex(wantMonth);
     const want = String(data.vendor || '').trim().replace(/\s+/g, '');
-    const vendor = vendors.find((v) => v.vendor.replace(/\s+/g, '') === want) || vendors.find((v) => v.vendor.replace(/\s+/g, '').includes(want) || want.includes(v.vendor.replace(/\s+/g, ''))) || vendors[0];
-    if (!vendor) throw appError('NOT_FOUND', '找不到指定廠商。');
+    const vendor = vendors.find((v) => v.vendor.replace(/\s+/g, '') === want) || (want ? vendors.find((v) => v.vendor.replace(/\s+/g, '').includes(want) || want.includes(v.vendor.replace(/\s+/g, ''))) : null);
+    if (!vendor) throw appError('NOT_FOUND', `學校菜單網站 ${month || wantMonth} 沒有「${data.vendor || ''}」的菜單（該月廠商：${vendors.map((v) => v.vendor).join('、') || '無'}）。`);
     const res = await fetchWithTimeout(`https://webap1.kshs.kh.edu.tw/kshssso/publicWebAP/lunchList/lunchDataListDownload.aspx?DLKey=${encodeURIComponent(vendor.dlKey)}&inline=1`, {}, 30000);
     if (!res.ok) throw appError('CRAWL_FAILED', `下載菜單失敗（${res.status}）。`);
     const buf = await res.arrayBuffer();
@@ -389,25 +393,50 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
   const t = setTimeout(() => c.abort(), timeoutMs);
   try { return await fetch(url, { ...options, signal: c.signal }); } finally { clearTimeout(t); }
 }
-async function loadCrawlIndex() {
-  let res;
-  try { res = await fetchWithTimeout('https://webap1.kshs.kh.edu.tw/kshssso/publicWebAP/lunchList/index.aspx'); }
-  catch { throw appError('CRAWL_FAILED', '無法連線到學校菜單網站，請稍後再試。'); }
-  if (!res.ok) throw appError('CRAWL_FAILED', `學校菜單網站回應錯誤（${res.status}）。`);
-  const html = await res.text();
+const CRAWL_INDEX_URL = 'https://webap1.kshs.kh.edu.tw/kshssso/publicWebAP/lunchList/index.aspx';
+function parseCrawlIndex(html) {
   const decode = (s) => String(s || '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&quot;/g, '"').trim();
   const vendors = [];
-  for (const row of html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
+  const seen = new Set();
+  for (const row of html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)) {
     const tds = [...row[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
     if (tds.length < 6) continue;
     const vendor = decode(tds[4].replace(/<[^>]+>/g, ''));
     const dlKey = (tds[5].match(/DLKey=(\d+)/) || [])[1] || '';
-    if (vendor && dlKey) vendors.push({ vendor, dlKey });
+    if (vendor && dlKey && !seen.has(`${vendor}|${dlKey}`)) { seen.add(`${vendor}|${dlKey}`); vendors.push({ vendor, dlKey }); }
   }
-  if (!vendors.length) throw appError('CRAWL_FAILED', '找不到任何廠商菜單資料，網站格式可能已變更。');
   const yearMatch = html.match(/ddlYearList[^>]*>([\s\S]*?)<\/select>/);
   const monthMatch = html.match(/ddlMonthList[^>]*>([\s\S]*?)<\/select>/);
   const year = yearMatch ? (yearMatch[1].match(/<option[^>]*selected[^>]*value="(\d+)"/i) || [])[1] || '' : '';
   const month = monthMatch ? (monthMatch[1].match(/<option[^>]*selected[^>]*value="(\d+)"/i) || [])[1] || '' : '';
   return { vendors, month: year && month ? `${year}-${String(Number(month)).padStart(2, '0')}` : '' };
+}
+async function loadCrawlIndex(wantMonth = '') {
+  let res;
+  try { res = await fetchWithTimeout(CRAWL_INDEX_URL); }
+  catch { throw appError('CRAWL_FAILED', '無法連線到學校菜單網站，請稍後再試。'); }
+  if (!res.ok) throw appError('CRAWL_FAILED', `學校菜單網站回應錯誤（${res.status}）。`);
+  let html = await res.text();
+  let parsed = parseCrawlIndex(html);
+  if (wantMonth && wantMonth !== parsed.month) {
+    // ASP.NET WebForms：帶回 VIEWSTATE/EVENTVALIDATION 並指定供餐年月 postback
+    const field = (name) => (html.match(new RegExp(`name="${name}"[^>]*value="([^"]*)"`)) || [])[1] || '';
+    const [year, month] = wantMonth.split('-');
+    const body = new URLSearchParams({
+      __VIEWSTATE: field('__VIEWSTATE'), __VIEWSTATEGENERATOR: field('__VIEWSTATEGENERATOR'),
+      __VIEWSTATEENCRYPTED: '', __EVENTVALIDATION: field('__EVENTVALIDATION'),
+      'ctl00$ContentPlaceHolder1$ddlYearList': year,
+      'ctl00$ContentPlaceHolder1$ddlMonthList': String(Number(month)),
+    });
+    try {
+      res = await fetchWithTimeout(CRAWL_INDEX_URL, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() }, 30000);
+    } catch { throw appError('CRAWL_FAILED', '無法連線到學校菜單網站，請稍後再試。'); }
+    if (!res.ok) throw appError('CRAWL_FAILED', `學校菜單網站回應錯誤（${res.status}）。`);
+    html = await res.text();
+    parsed = parseCrawlIndex(html);
+    if (parsed.month !== wantMonth) throw appError('CRAWL_FAILED', `學校菜單網站沒有 ${wantMonth} 的菜單頁（目前顯示 ${parsed.month || '未知月份'}）。`);
+    return parsed; // 該月無廠商時 vendors 為空，由呼叫端明確告知
+  }
+  if (!parsed.vendors.length) throw appError('CRAWL_FAILED', '找不到任何廠商菜單資料，網站格式可能已變更。');
+  return parsed;
 }

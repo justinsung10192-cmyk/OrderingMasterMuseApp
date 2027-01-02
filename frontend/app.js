@@ -2399,10 +2399,21 @@ document.addEventListener('click', async (e) => {
       toast('載入廠商清單中…'); const idx = await api('lunchCrawlVendors', {});
       const vendors = idx.vendors || [];
       openModal(`<h2>合作社菜單爬蟲</h2>
-        <label class="lbl">廠商</label><select id="crawl-vendor" class="field">${vendors.map((v) => `<option value="${esc(v.vendor)}">${esc(v.vendor)}</option>`).join('')}</select>
-        <label class="lbl">月份</label><input id="crawl-month" class="field" value="${esc(idx.month || taipeiToday().slice(0, 7))}">
+        <label class="lbl">月份（改月份會重載該月廠商）</label><input id="crawl-month" type="month" class="field" value="${esc(idx.month || taipeiToday().slice(0, 7))}">
+        <label class="lbl">廠商（<span id="crawl-count">${vendors.length}</span> 家，依學校網站該月清單）</label><select id="crawl-vendor" class="field">${vendors.map((v) => `<option value="${esc(v.vendor)}">${esc(v.vendor)}</option>`).join('')}</select>
         <label class="lbl">抓不到價格時的預設價格（元）</label><input id="crawl-price" class="field" inputmode="numeric" value="65">
         <button class="btn block" id="btn-crawl-go">下載並辨識</button><button class="btn secondary block" data-close-btn style="margin-top:8px">取消</button>`);
+      $('#crawl-month').onchange = async () => {
+        try {
+          toast('載入該月廠商中…');
+          const r = await api('lunchCrawlVendors', { month: $('#crawl-month').value.trim() });
+          const list = r.vendors || [];
+          $('#crawl-vendor').innerHTML = list.map((v) => `<option value="${esc(v.vendor)}">${esc(v.vendor)}</option>`).join('');
+          $('#crawl-count').textContent = list.length;
+          $('#btn-crawl-go').disabled = !list.length;
+          if (!list.length) toast(`學校網站 ${$('#crawl-month').value} 沒有廠商菜單。`);
+        } catch (e) { toast(e.message); }
+      };
       $('#btn-crawl-go').onclick = async () => {
         try {
           toast('下載辨識中，請稍候…');

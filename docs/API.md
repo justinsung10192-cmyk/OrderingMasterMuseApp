@@ -89,6 +89,11 @@
 `aiRecognizeMenu` / `aiRecognizeMonthlyMenu`（A；需 Gemini 或 OpenAI 金鑰，未設定時明確報錯）、
 `aiGetSettings` / `aiSaveSettings`（A；金鑰只存後端，不回傳）、
 `lunchCrawlVendors` / `lunchCrawlMenu`（A；雄中合作社午餐菜單網站，廠商清單＋PDF 再送 AI 辨識）。
+爬蟲依供餐年月查詢來源（`month: "YYYY-MM"` 實際 postback 該月，2027-01-02 修；
+來源 2027-01 只有大家鐵路／太師傅／米寶三家，屬來源本身，該月無廠商回空清單，
+指定廠商不存在明確報錯、不改抓其他家）。每日菜單匯入
+（`adminImportMonthlyMenu`／`adminImportVendorMenu` entries）改批次寫入：
+預載既有品項/場次後 `db.batch` 分批（每批 50 句）upsert，已刪除場次不重建。
 
 ## 錯誤碼
 

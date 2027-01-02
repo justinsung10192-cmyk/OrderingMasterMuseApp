@@ -349,30 +349,76 @@ async function findOrCreateStoreByName(db, classId, name) {
   await qRun(db, 'INSERT INTO stores (id, class_id, name, sort_order, is_active, is_deleted, created_at, updated_at) VALUES (?, ?, ?, 0, 1, 0, ?, ?)', [id, classId, clean, nowMs(), nowMs()]);
   return { id, class_id: classId, name: clean, is_active: 1, is_deleted: 0, created: true };
 }
-async function upsertDailyItem(db, classId, storeId, menuDate, item, namePrefix = '') {
-  const name = reqStr(`${namePrefix}${item?.name || ''}`, 80);
-  if (!name) return { saved: 0, created: 0 };
-  const priceCents = reqMoney(item.price, { allowZero: true, name: '品項價格' });
-  const options = normalizeOptions(item.options);
-  const dish = reqStr(item.dish || '', 80);
-  const existing = await qOne(db, 'SELECT * FROM menu_items WHERE class_id = ? AND store_id = ? AND name = ? AND menu_date = ? ORDER BY is_deleted ASC, created_at ASC LIMIT 1', [classId, storeId, name, menuDate]);
-  if (existing) {
-    await qRun(db, 'UPDATE menu_items SET dish = ?, price_cents = ?, options_json = ?, is_vegetarian = ?, is_active = 1, is_deleted = 0, updated_at = ? WHERE id = ?', [dish, priceCents, JSON.stringify(options), item.vegetarian === true ? 1 : 0, nowMs(), existing.id]);
-    return { saved: 1, created: 0 };
+// 每日菜單批次匯入（2027-01-02 修寫入慢）：舊版逐品項 SELECT+INSERT/UPDATE、
+// 逐日 SELECT+INSERT 場次，整月菜單要數百次串行 D1 往返。改為：先在記憶體
+// 驗證/去重，依店家各一次查詢預載既有品項與場次，再以 db.batch 分批寫入
+// （每批 50 句、批內單一交易；批與批之間非原子，與舊版逐筆語意相同，
+// 重跑匯入為 upsert 可安全補齊）。entries: [{storeId, date, items, namePrefix, cutoffTime}]
+async function importDailyEntries(db, classId, entries) {
+  const byKey = new Map(); // storeId|date|name -> 品項（同批重複後者覆蓋，saved 仍逐筆計）
+  const sessionDays = new Map(); // storeId|date -> cutoffTime（有成功品項才建草稿場次）
+  let saved = 0;
+  for (const entry of entries) {
+    let entrySaved = 0;
+    for (const item of entry.items.slice(0, 100)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
+      try {
+        const name = reqStr(`${entry.namePrefix || ''}${item.name || ''}`, 80);
+        if (!name) continue;
+        const parsed = {
+          storeId: entry.storeId, date: entry.date, name,
+          dish: reqStr(item.dish || '', 80),
+          priceCents: reqMoney(item.price, { allowZero: true, name: '品項價格' }),
+          optionsJson: JSON.stringify(normalizeOptions(item.options)),
+          vegetarian: item.vegetarian === true ? 1 : 0,
+          sortOrder: reqInt(item.sortOrder ?? 0, 0, 10000, '排序'),
+        };
+        byKey.set(`${entry.storeId}|${entry.date}|${name}`, parsed);
+        saved++; entrySaved++;
+      } catch (e) { if (e?.code === 'INVALID_INPUT') continue; throw e; }
+    }
+    if (entrySaved) sessionDays.set(`${entry.storeId}|${entry.date}`, entry.cutoffTime || '10:00');
   }
-  await qRun(db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)',
-    [uuid(), classId, storeId, name, dish, priceCents, JSON.stringify(options), menuDate, item.vegetarian === true ? 1 : 0, reqInt(item.sortOrder ?? 0, 0, 10000, '排序'), nowMs(), nowMs()]);
-  return { saved: 1, created: 1 };
-}
-async function ensureDraftSession(db, classId, storeId, orderDate, cutoffTime = '10:00') {
-  const existing = await qOne(db, 'SELECT * FROM sessions WHERE class_id = ? AND store_id = ? AND order_date = ? ORDER BY is_deleted ASC, created_at ASC LIMIT 1', [classId, storeId, orderDate]);
-  if (existing) return { created: 0, sessionId: existing.id, respectedDeleted: Boolean(existing.is_deleted) };
-  const cutoffMs = taipeiLocalToMs(orderDate, reqTime(cutoffTime) || '10:00');
-  const id = uuid();
-  await qRun(db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?)`,
-    [id, classId, storeId, orderDate, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(orderDate), nowMs(), nowMs()]);
-  return { created: 1, sessionId: id, respectedDeleted: false };
+  if (!saved) return { saved: 0, createdItems: 0, createdSessions: 0 };
+  const storeIds = [...new Set([...byKey.values()].map((x) => x.storeId))];
+  const existingItems = new Map();
+  const existingSessions = new Set();
+  await Promise.all(storeIds.map(async (storeId) => {
+    const dates = [...byKey.values()].filter((x) => x.storeId === storeId).map((x) => x.date).sort();
+    const [items, sessions] = await Promise.all([
+      qAll(db, 'SELECT id, name, menu_date, is_deleted, created_at FROM menu_items WHERE class_id = ? AND store_id = ? AND menu_date >= ? AND menu_date <= ? ORDER BY is_deleted ASC, created_at ASC', [classId, storeId, dates[0], dates[dates.length - 1]]),
+      qAll(db, 'SELECT order_date FROM sessions WHERE class_id = ? AND store_id = ? AND order_date >= ? AND order_date <= ?', [classId, storeId, dates[0], dates[dates.length - 1]]),
+    ]);
+    for (const r of items) {
+      const k = `${storeId}|${r.menu_date}|${r.name}`;
+      if (!existingItems.has(k)) existingItems.set(k, r.id);
+    }
+    for (const r of sessions) existingSessions.add(`${storeId}|${r.order_date}`);
+  }));
+  const now = nowMs();
+  const stmts = [];
+  let createdItems = 0, createdSessions = 0;
+  for (const [k, x] of byKey) {
+    const existingId = existingItems.get(k);
+    if (existingId) {
+      stmts.push(stmt(db, 'UPDATE menu_items SET dish = ?, price_cents = ?, options_json = ?, is_vegetarian = ?, is_active = 1, is_deleted = 0, updated_at = ? WHERE id = ?', [x.dish, x.priceCents, x.optionsJson, x.vegetarian, now, existingId]));
+    } else {
+      createdItems++;
+      stmts.push(stmt(db, 'INSERT INTO menu_items (id, class_id, store_id, name, dish, price_cents, options_json, menu_date, is_vegetarian, is_active, is_deleted, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)',
+        [uuid(), classId, x.storeId, x.name, x.dish, x.priceCents, x.optionsJson, x.date, x.vegetarian, x.sortOrder, now, now]));
+    }
+  }
+  for (const [k, cutoffTime] of sessionDays) {
+    if (existingSessions.has(k)) continue; // 已有場次（含已刪除）不重建，尊重管理員刪除
+    const [storeId, date] = k.split('|');
+    const cutoffMs = taipeiLocalToMs(date, reqTime(cutoffTime) || '10:00');
+    createdSessions++;
+    stmts.push(stmt(db, `INSERT INTO sessions (id, class_id, store_id, order_date, cutoff_at, cutoff_iso, week_label, is_open, is_treat, treat_cap_cents, treat_used_cents, start_notice_sent, cutoff_reminder_sent, is_deleted, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?)`,
+      [uuid(), classId, storeId, date, cutoffMs, new Date(cutoffMs).toISOString(), weekLabelOf(date), now, now]));
+  }
+  for (let i = 0; i < stmts.length; i += 50) await db.batch(stmts.slice(i, i + 50));
+  return { saved, createdItems, createdSessions };
 }
 
 export const adminActions = {
@@ -1212,27 +1258,26 @@ export const adminActions = {
       selectedStore = await qOne(ctx.db, 'SELECT * FROM stores WHERE id = ? AND class_id = ? AND is_deleted = 0', [reqId(data.storeId), ctx.classId]);
       if (!selectedStore) throw appError('NOT_FOUND', '找不到店家。');
     }
-    let saved = 0, createdItems = 0, createdSessions = 0, createdStores = 0;
+    let createdStores = 0;
+    const storeCache = new Map();
+    const collected = [];
     for (const entry of data.entries) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
       if (!isValidDateStr(entry.date) || !Array.isArray(entry.items) || !entry.items.length) continue;
       let store = selectedStore;
       const entryStoreName = reqStr(entry.store || entry.storeName || '', 60);
       if (entryStoreName) {
-        store = await findOrCreateStoreByName(ctx.db, ctx.classId, entryStoreName);
-        if (store.created) createdStores++;
+        if (!storeCache.has(entryStoreName)) {
+          const found = await findOrCreateStoreByName(ctx.db, ctx.classId, entryStoreName);
+          if (found.created) createdStores++;
+          storeCache.set(entryStoreName, found);
+        }
+        store = storeCache.get(entryStoreName);
       }
       if (!store) throw appError('INVALID_INPUT', '請選擇要寫入的店家。');
-      let entrySaved = 0;
-      for (const item of entry.items.slice(0, 100)) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
-        try {
-          const r = await upsertDailyItem(ctx.db, ctx.classId, store.id, entry.date, item);
-          saved += r.saved; createdItems += r.created; entrySaved += r.saved;
-        } catch (e) { if (e?.code === 'INVALID_INPUT') continue; throw e; }
-      }
-      if (entrySaved) createdSessions += (await ensureDraftSession(ctx.db, ctx.classId, store.id, entry.date, cutoffTime)).created;
+      collected.push({ storeId: store.id, date: entry.date, items: entry.items, cutoffTime });
     }
+    const { saved, createdItems, createdSessions } = await importDailyEntries(ctx.db, ctx.classId, collected);
     await audit(ctx.db, ctx.classId, ctx.user.id, 'adminImportMonthlyMenu', 'dailyMenu', selectedStore?.id || '', { saved, createdItems, createdSessions, createdStores });
     return { ok: true, saved, items: saved, createdItems, sessions: createdSessions, createdSessions, stores: createdStores };
   },
@@ -1244,20 +1289,13 @@ export const adminActions = {
       if (!data.entries.length) throw appError('INVALID_INPUT', '沒有可匯入的菜單資料。');
       if (data.entries.length > 200) throw appError('INVALID_INPUT', '單次最多匯入 200 天。');
       const dailyStore = await findOrCreateStoreByName(ctx.db, ctx.classId, '內訂');
-      let saved = 0, createdItems = 0, createdSessions = 0;
+      const collected = [];
       for (const entry of data.entries) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
         if (!isValidDateStr(entry.date) || !Array.isArray(entry.items) || !entry.items.length) continue;
-        let entrySaved = 0;
-        for (const item of entry.items.slice(0, 100)) {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) throw appError('INVALID_INPUT', '匯入資料格式不正確。');
-          try {
-            const r = await upsertDailyItem(ctx.db, ctx.classId, dailyStore.id, entry.date, item, `${storeName}-`);
-            saved += r.saved; createdItems += r.created; entrySaved += r.saved;
-          } catch (e) { if (e?.code === 'INVALID_INPUT') continue; throw e; }
-        }
-        if (entrySaved) createdSessions += (await ensureDraftSession(ctx.db, ctx.classId, dailyStore.id, entry.date, '10:00')).created;
+        collected.push({ storeId: dailyStore.id, date: entry.date, items: entry.items, namePrefix: `${storeName}-`, cutoffTime: '10:00' });
       }
+      const { saved, createdItems, createdSessions } = await importDailyEntries(ctx.db, ctx.classId, collected);
       await audit(ctx.db, ctx.classId, ctx.user.id, 'adminImportVendorMenu', 'store', dailyStore.id, { vendor: storeName, saved, createdItems, createdSessions });
       return { ok: true, storeId: dailyStore.id, storeName: dailyStore.name, saved, createdItems, createdSessions, sessions: createdSessions };
     }
